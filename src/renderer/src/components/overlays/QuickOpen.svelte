@@ -2,12 +2,13 @@
      folder or #tag, "Create note", and commands (">" lists commands only). -->
 <script lang="ts">
   import { untrack, tick } from "svelte";
-  import { Check, ChevronsRight, FileText, PanelRight, Plus, Search } from "@lucide/svelte";
+  import { Check, ChevronsRight, FileText, Hash, Image, PanelRight, Plus, Search } from "@lucide/svelte";
+  import type { HeadingHit, QuickOpenMediaHit } from "@shared/ipc";
   import { fuzzyMatch, type QuickOpenHit } from "@core/quickOpen";
-  import { dirname, stem, withoutExtension } from "@core/paths";
+  import { dirname, stem } from "@core/paths";
   import { app } from "../../lib/app.svelte";
   import { commandById, commands, workspaceCommands, type Command } from "../../lib/commands";
-  import { call, run } from "../../lib/host";
+  import { call, host, run } from "../../lib/host";
   import Modal from "./Modal.svelte";
   import Highlighted from "./Highlighted.svelte";
   import CanvasMarkdown from "../detail/CanvasMarkdown.svelte";
@@ -16,9 +17,10 @@
   let showPreview = $state(
     (() => {
       try {
-        return localStorage.getItem(PREVIEW_KEY) === "1";
+        const stored = localStorage.getItem(PREVIEW_KEY);
+        return stored === null ? true : stored === "1";
       } catch {
-        return false;
+        return true;
       }
     })(),
   );
@@ -31,16 +33,21 @@
 
   let previewPath = $state<string | null>(null);
   let previewData = $state<{ title: string; text: string } | null>(null);
+  let previewMediaText = $state<string | null>(null);
   let previewSeq = 0;
 
   type Row =
     | { kind: "note"; key: string; hit: QuickOpenHit }
+    | { kind: "heading"; key: string; hit: HeadingHit }
+    | { kind: "media"; key: string; hit: QuickOpenMediaHit }
     | { kind: "create"; key: string; name: string }
     | { kind: "command"; key: string; command: Command; indices: number[] };
 
   let query = $state(app.quickOpen?.query ?? "");
   let selected = $state(0);
   let hits = $state<QuickOpenHit[]>([]);
+  let headingHits = $state<HeadingHit[]>([]);
+  let mediaHits = $state<QuickOpenMediaHit[]>([]);
   /** The query `hits` were fetched for. */
   let hitsQuery = $state<string | null>(null);
   let list = $state<HTMLDivElement>();
@@ -63,19 +70,39 @@
   /** Picking a note for another command (QO-08): notes only, no creating or commands. */
   const pick = $derived(app.quickOpen?.pick ?? null);
   const commandMode = $derived(!pick && trimmed.startsWith(">"));
-  const tagMode = $derived(trimmed.startsWith("#"));
+  const headingMode = $derived(!pick && trimmed.startsWith("##"));
+  const tagMode = $derived(!headingMode && trimmed.startsWith("#"));
 
   let request = 0;
   $effect(() => {
     if (commandMode || !app.vault) return;
     const text = trimmed;
+    const isHeading = headingMode;
+    const isPick = Boolean(pick);
     void app.vault.indexRevision;
     void app.vault.recentNotes;
     const id = ++request;
-    call<QuickOpenHit[] | undefined>("quickOpen", text, 30)
-      .then((result) => {
+    if (isHeading) {
+      const hq = text.slice(2).trim();
+      call<HeadingHit[] | undefined>("quickOpenHeadings", hq, 40)
+        .then((result) => {
+          if (id !== request) return;
+          headingHits = result ?? [];
+          hits = [];
+          mediaHits = [];
+          hitsQuery = text;
+        })
+        .catch((error: unknown) => console.error("[quickOpenHeadings]", error));
+      return;
+    }
+    const noteReq = call<QuickOpenHit[] | undefined>("quickOpen", text, 30);
+    const mediaReq = !isPick && !tagMode && text !== "" ? call<QuickOpenMediaHit[] | undefined>("quickOpenMedia", text, 8) : Promise.resolve([]);
+    Promise.all([noteReq, mediaReq])
+      .then(([noteRes, mediaRes]) => {
         if (id !== request) return;
-        hits = result ?? [];
+        hits = noteRes ?? [];
+        mediaHits = mediaRes ?? [];
+        headingHits = [];
         hitsQuery = text;
       })
       .catch((error: unknown) => console.error("[quickOpen]", error));
@@ -106,19 +133,24 @@
 
   const loaded = $derived(commandMode || hitsQuery === trimmed);
 
-  const sections = $derived.by((): { notes: Row[]; commands: Row[] } => {
-    if (commandMode) return { notes: [], commands: matchingCommands(trimmed.slice(1).trim(), 200) };
+  const sections = $derived.by((): { notes: Row[]; headings: Row[]; media: Row[]; commands: Row[] } => {
+    if (commandMode) return { notes: [], headings: [], media: [], commands: matchingCommands(trimmed.slice(1).trim(), 200) };
+    if (headingMode) {
+      const headings: Row[] = headingHits.map((hit) => ({ kind: "heading", key: `heading:${hit.path}:${hit.line}`, hit }));
+      return { notes: [], headings, media: [], commands: [] };
+    }
     const notes: Row[] = hits.filter((hit) => !pick?.exclude.includes(hit.path)).map((hit) => ({ kind: "note", key: "note:" + hit.path, hit }));
-    if (pick) return { notes, commands: [] };
+    if (pick) return { notes, headings: [], media: [], commands: [] };
+    const media: Row[] = mediaHits.map((hit) => ({ kind: "media", key: "media:" + hit.path, hit }));
     const plain = trimmed !== "" && !tagMode;
     if (plain) {
       const lower = trimmed.toLowerCase();
       const exact = hits.some((hit) => stem(hit.path).toLowerCase() === lower);
       if (!exact) notes.push({ kind: "create", key: "create", name: trimmed });
     }
-    return { notes, commands: plain ? matchingCommands(trimmed, 4) : [] };
+    return { notes, headings: [], media, commands: plain ? matchingCommands(trimmed, 4) : [] };
   });
-  const rows = $derived([...sections.notes, ...sections.commands]);
+  const rows = $derived([...sections.notes, ...sections.headings, ...sections.media, ...sections.commands]);
 
   $effect(() => {
     if (selected >= rows.length) selected = Math.max(0, rows.length - 1);
@@ -159,6 +191,8 @@
     close();
     if (row.kind === "note" && pick) pick.onPick(row.hit.path);
     else if (row.kind === "note") run("open", row.hit.path, newTab);
+    else if (row.kind === "heading") run("reveal", row.hit.path, row.hit.line, 0, 0);
+    else if (row.kind === "media") run("open", row.hit.path, newTab);
     else if (row.kind === "create") run("createNoteNamed", row.name, newTab);
     else {
       // Let the palette close (and focus return) before the command runs.
@@ -168,12 +202,43 @@
   }
 
   const selectedRow = $derived(rows[selected] ?? null);
-  const selectedNotePath = $derived(selectedRow?.kind === "note" ? selectedRow.hit.path : null);
+  const selectedNotePath = $derived(
+    selectedRow?.kind === "note"
+      ? selectedRow.hit.path
+      : selectedRow?.kind === "heading"
+        ? selectedRow.hit.path
+        : null,
+  );
+  const selectedMedia = $derived(selectedRow?.kind === "media" ? selectedRow.hit : null);
 
   $effect(() => {
-    if (!showPreview || !selectedNotePath) {
+    if (!showPreview) {
       previewPath = null;
       previewData = null;
+      previewMediaText = null;
+      return;
+    }
+    if (selectedMedia) {
+      previewPath = selectedMedia.path;
+      previewData = null;
+      previewMediaText = null;
+      const target = selectedMedia.path;
+      const seq = ++previewSeq;
+      const timer = setTimeout(() => {
+        void call<string | null>("getAttachmentText", target)
+          .then((txt) => {
+            if (seq === previewSeq) previewMediaText = txt ?? "";
+          })
+          .catch(() => {
+            if (seq === previewSeq) previewMediaText = "";
+          });
+      }, 60);
+      return () => clearTimeout(timer);
+    }
+    if (!selectedNotePath) {
+      previewPath = null;
+      previewData = null;
+      previewMediaText = null;
       return;
     }
     const target = selectedNotePath;
@@ -184,6 +249,7 @@
           if (seq !== previewSeq) return;
           previewPath = target;
           previewData = result ?? null;
+          previewMediaText = null;
         })
         .catch(() => {
           if (seq === previewSeq) previewData = null;
@@ -275,6 +341,24 @@
   >
     {#if row.kind === "note"}
       {@render noteRow(row.hit, isSelected)}
+    {:else if row.kind === "heading"}
+      <span class="icon"><Hash size={15} /></span>
+      <span class="main">
+        <span class="h-lvl">H{row.hit.level}</span>
+        <Highlighted text={row.hit.heading} indices={row.hit.indices} />
+      </span>
+      <span class="folder" title={row.hit.path}><bdi dir="ltr">{row.hit.title}</bdi></span>
+    {:else if row.kind === "media"}
+      <span class="icon">
+        {#if row.hit.kind === "pdf"}<FileText size={15} />{:else}<Image size={15} />{/if}
+      </span>
+      <span class="main">
+        <span class="media-pill" class:pdf={row.hit.kind === "pdf"}>{row.hit.kind.toUpperCase()}</span>
+        <Highlighted text={row.hit.name} indices={row.hit.indices} />
+      </span>
+      {#if dirname(row.hit.path)}
+        <span class="folder" title={row.hit.path}><bdi dir="ltr">{dirname(row.hit.path).split("/").join(" / ")}</bdi></span>
+      {/if}
     {:else if row.kind === "create"}
       <span class="icon"><Plus size={16} /></span>
       <span class="main create">Create note “{row.name}”</span>
@@ -294,6 +378,8 @@
     <Search size={18} />
     {#if commandMode}
       <span class="mode-badge">Commands</span>
+    {:else if headingMode}
+      <span class="mode-badge">Headings</span>
     {:else if tagMode}
       <span class="mode-badge">Tags</span>
     {/if}
@@ -301,7 +387,7 @@
       bind:this={input}
       bind:value={query}
       data-autofocus
-      placeholder={pick ? pick.title : "Find a note, #tag, or > command"}
+      placeholder={pick ? pick.title : "Find a note, PDF/image, #tag, ##heading, or > command"}
       spellcheck="false"
       autocomplete="off"
       role="combobox"
@@ -333,20 +419,49 @@
           {@render rowView(row, index)}
         {/each}
       {/if}
-      {#if sections.commands.length > 0}
-        <div class="section-label label">Commands</div>
-        {#each sections.commands as row, offset (row.key)}
+      {#if sections.headings.length > 0}
+        <div class="section-label label">Headings</div>
+        {#each sections.headings as row, offset (row.key)}
           {@render rowView(row, sections.notes.length + offset)}
         {/each}
       {/if}
+      {#if sections.media.length > 0}
+        <div class="section-label label">PDFs &amp; Images</div>
+        {#each sections.media as row, offset (row.key)}
+          {@render rowView(row, sections.notes.length + sections.headings.length + offset)}
+        {/each}
+      {/if}
+      {#if sections.commands.length > 0}
+        <div class="section-label label">Commands</div>
+        {#each sections.commands as row, offset (row.key)}
+          {@render rowView(row, sections.notes.length + sections.headings.length + sections.media.length + offset)}
+        {/each}
+      {/if}
       {#if rows.length === 0 && loaded}
-        <div class="empty">{tagMode ? "No notes with that tag" : "No matches"}</div>
+        <div class="empty">{tagMode ? "No notes with that tag" : headingMode ? "No matching headings" : "No matches"}</div>
       {/if}
     </div>
 
     {#if showPreview}
-      <aside class="preview-pane" aria-label="Note preview">
-        {#if selectedNotePath && previewPath === selectedNotePath && previewData}
+      <aside class="preview-pane" aria-label="Preview">
+        {#if selectedMedia}
+          <div class="preview-head">
+            <span class="preview-title">{selectedMedia.name}</span>
+            {#if dirname(selectedMedia.path)}
+              <span class="preview-folder">{dirname(selectedMedia.path).split("/").join(" / ")}</span>
+            {/if}
+          </div>
+          <div class="preview-body">
+            {#if selectedMedia.kind === "image"}
+              <img class="preview-img" src={host.assetUrl("embed", "/" + selectedMedia.path, "")} alt={selectedMedia.name} />
+            {/if}
+            {#if previewMediaText && previewMediaText.trim()}
+              <pre class="preview-ocr">{previewMediaText.slice(0, 2000)}</pre>
+            {:else if selectedMedia.kind === "pdf"}
+              <p class="preview-empty">Press Enter to open PDF in-app</p>
+            {/if}
+          </div>
+        {:else if selectedNotePath && previewPath === selectedNotePath && previewData}
           <div class="preview-head">
             <span class="preview-title">{previewData.title}</span>
             {#if dirname(selectedNotePath)}
@@ -381,7 +496,7 @@
       <span><span class="keycap">Shift+↵</span> create</span>
       <span><span class="keycap">Ctrl+P</span> preview</span>
       <span class="spacer"></span>
-      <span>#tag · &gt; commands</span>
+      <span>#tag · ##heading · &gt; commands</span>
     {/if}
   </footer>
 </Modal>
@@ -594,5 +709,39 @@
   }
   .spacer {
     flex: 1;
+  }
+  .h-lvl,
+  .media-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 0 5px;
+    margin-right: 6px;
+    border-radius: 4px;
+    font-size: 10px;
+    font-weight: 700;
+    background: rgba(var(--ui-accent-rgb), 0.14);
+    color: var(--ui-accent);
+    vertical-align: middle;
+  }
+  .media-pill.pdf {
+    background: rgba(235, 87, 87, 0.16);
+    color: #ef6b6b;
+  }
+  .preview-img {
+    max-width: 100%;
+    max-height: 220px;
+    border-radius: 6px;
+    object-fit: contain;
+    margin-bottom: 10px;
+    display: block;
+  }
+  .preview-ocr {
+    margin: 0;
+    white-space: pre-wrap;
+    word-break: break-word;
+    font-family: var(--hc-mono, ui-monospace, monospace);
+    font-size: 11.5px;
+    line-height: 1.5;
+    color: var(--ui-text-2);
   }
 </style>

@@ -35,6 +35,8 @@
   const canvas = $derived(vault?.canvas ?? null);
   /** The active tab shows a `.base` file in the Base view (UI-46). */
   const base = $derived(vault?.base ?? null);
+  /** The active tab shows a PDF or image attachment natively in-app. */
+  const media = $derived(vault?.media ?? null);
   /** Stacked tabs (UI-48): the primary pane shows every tab as a column instead of the one editor. */
   const stacked = $derived(Boolean(vault?.stackTabs) && (vault?.tabs.some((tab) => tab.path !== null) ?? false));
   /** The pane tree (UI-40); the primary pane alone until a vault is open. */
@@ -103,7 +105,7 @@
         {#if app.settings.showFormattingBar && !app.readingView && hasNote}
           <FormattingBar />
         {/if}
-        {#if hasNote || canvas || base}
+        {#if hasNote || canvas || base || media}
           <Breadcrumb />
         {/if}
       {/if}
@@ -124,6 +126,8 @@
           {#await import("./components/detail/CanvasView.svelte") then { default: CanvasView }}<CanvasView {canvas} />{/await}
         {:else if vault && base}
           {#await import("./components/detail/BaseView.svelte") then { default: BaseView }}<BaseView {base} />{/await}
+        {:else if vault && media}
+          {#await import("./components/detail/MediaView.svelte") then { default: MediaView }}<MediaView {media} />{/await}
         {:else if vault && !hasNote}
           <EmptyEditor />
         {/if}
@@ -169,6 +173,7 @@
 {#if vault?.conflict}{#await import("./components/overlays/ConflictSheet.svelte") then { default: ConflictSheet }}<ConflictSheet />{/await}{/if}
 {#if app.syncReview}{#await import("./components/overlays/SyncConflictSheet.svelte") then { default: SyncConflictSheet }}<SyncConflictSheet />{/await}{/if}
 {#if app.graphOpen && vault}{#await import("./components/overlays/GraphView.svelte") then { default: GraphView }}<GraphView />{/await}{/if}
+{#if app.vaultHealthOpen && vault}{#await import("./components/overlays/VaultHealthDialog.svelte") then { default: VaultHealthDialog }}<VaultHealthDialog />{/await}{/if}
 {#if vault?.pendingDeletion}{#await import("./components/overlays/DeleteConfirm.svelte") then { default: DeleteConfirm }}<DeleteConfirm />{/await}{/if}
 {#if app.renamingTag !== null && vault}{#await import("./components/overlays/RenameTagDialog.svelte") then { default: RenameTagDialog }}<RenameTagDialog />{/await}{/if}
 {#if app.renamingAttachment !== null && vault}{#await import("./components/overlays/RenameAttachmentDialog.svelte") then { default: RenameAttachmentDialog }}<RenameAttachmentDialog />{/await}{/if}

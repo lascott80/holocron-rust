@@ -3,6 +3,7 @@
      clicking elsewhere hides it and keeps the draft. Enter is a new line. -->
 <script lang="ts">
   import { onMount, tick } from "svelte";
+  import { Pin, PinOff } from "@lucide/svelte";
   import type { CaptureInfo, CaptureResult, UiRequest } from "@shared/ipc";
   import type { CaptureTarget } from "@shared/settings";
   import { call, host, run } from "../lib/host";
@@ -15,7 +16,13 @@
   let target = $state<CaptureTarget>("daily");
   let error = $state<string | null>(null);
   let saving = $state(false);
+  let pinnedOnTop = $state(true);
   let textarea = $state<HTMLTextAreaElement | null>(null);
+
+  function togglePin() {
+    pinnedOnTop = !pinnedOnTop;
+    run("setAlwaysOnTop", pinnedOnTop, "capture");
+  }
 
   const targets: { value: CaptureTarget; label: string }[] = [
     { value: "daily", label: "Today’s note" },
@@ -101,6 +108,16 @@
       </div>
       <span class="vault" title={targetPath ?? ""}>{info.vaultName}</span>
     {/if}
+    <button
+      class="pin-btn"
+      class:on={pinnedOnTop}
+      title={pinnedOnTop ? "Pinned on top — click to unpin" : "Pin Quick Capture always on top"}
+      aria-label="Pin Quick Capture on top"
+      aria-pressed={pinnedOnTop}
+      onclick={togglePin}
+    >
+      {#if pinnedOnTop}<PinOff size={13} />{:else}<Pin size={13} />{/if}
+    </button>
   </header>
 
   {#if info && !info.vaultName}
@@ -137,6 +154,25 @@
 <style>
   :global(body) {
     background: var(--ui-overlay);
+  }
+  .pin-btn {
+    margin-left: auto;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 24px;
+    height: 24px;
+    border: 0;
+    border-radius: 5px;
+    background: transparent;
+    color: var(--ui-text-3);
+  }
+  .pin-btn:hover {
+    background: var(--ui-chip);
+    color: var(--ui-text);
+  }
+  .pin-btn.on {
+    color: var(--ui-accent);
   }
   .capture {
     display: flex;

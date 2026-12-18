@@ -174,9 +174,12 @@ pub struct VaultView {
     pub doc: Option<DocView>,
     pub canvas: Option<serde_json::Value>,
     pub base: Option<serde_json::Value>,
+    pub media: Option<serde_json::Value>,
     pub conflict: Option<ConflictView>,
     pub templates: Vec<String>,
     pub is_indexing: bool,
+    pub is_indexing_media: bool,
+    pub media_indexed_count: usize,
     pub properties: Vec<PropertySummary>,
 }
 
@@ -189,6 +192,7 @@ pub struct AppState {
     pub error_message: Option<String>,
     pub version: String,
     pub is_dark: bool,
+    pub always_on_top: bool,
     pub update: UpdateView,
     pub quick_capture: QuickCaptureView,
     pub spelling: SpellingView,

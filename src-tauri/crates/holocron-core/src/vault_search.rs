@@ -15,6 +15,7 @@ enum Token {
     Tag(String),
     Path(String),
     File(String),
+    DocType(String),
     Property(String, Option<String>),
     Task(TaskFilter, Option<String>),
     Exclude(Box<Token>),
@@ -381,6 +382,7 @@ fn parse_token(raw: &str) -> Option<Token> {
             "tag" => return Some(Token::Tag(v.trim_start_matches('#').to_string())),
             "path" => return Some(Token::Path(v)),
             "file" => return Some(Token::File(v)),
+            "type" => return Some(Token::DocType(v.to_ascii_lowercase())),
             "content" => return Some(Token::Content(v)),
             "task" => return Some(Token::Task(TaskFilter::Any, if v.is_empty() { None } else { Some(v) })),
             "task-todo" => return Some(Token::Task(TaskFilter::Todo, if v.is_empty() { None } else { Some(v) })),
@@ -406,6 +408,19 @@ fn token_matches(tok: &Token, path: &str, text: &str, info: Option<&NoteInfo>, m
         Token::Content(t) => contains_str(text, t, match_case),
         Token::Path(p) => contains_str(path, p, match_case),
         Token::File(f) => contains_str(paths::basename(path), f, match_case),
+        Token::DocType(kind) => {
+            let ext = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+            let is_pdf = ext == "pdf";
+            let is_img = matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp" | "tif" | "tiff" | "avif");
+            let is_note = paths::is_note(path);
+            match kind.as_str() {
+                "pdf" => is_pdf,
+                "image" | "img" | "screenshot" => is_img,
+                "media" | "attachment" => is_pdf || is_img,
+                "note" | "md" | "markdown" => is_note,
+                other => ext == other,
+            }
+        }
         Token::Tag(tag) => {
             let want = tag.to_ascii_lowercase();
             let prefix = format!("{want}/");

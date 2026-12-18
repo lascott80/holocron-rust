@@ -4,7 +4,7 @@
      (titleBarOverlay), so the bar leaves room for them. -->
 <script lang="ts">
   import { getCurrentWindow } from "@tauri-apps/api/window";
-  import { ArrowLeft, ArrowRight, CalendarDays, FilePlus2, Minus, PanelLeft, PanelLeftClose, PanelRight, PanelRightClose, Search, Square, Waypoints, X } from "@lucide/svelte";
+  import { ArrowLeft, ArrowRight, CalendarDays, FilePlus2, HeartPulse, Minus, PanelLeft, PanelLeftClose, PanelRight, PanelRightClose, Pin, PinOff, Search, Square, Waypoints, X } from "@lucide/svelte";
   import Logo from "./Logo.svelte";
   import CalendarPopover from "./detail/CalendarPopover.svelte";
   import { app } from "../lib/app.svelte";
@@ -31,7 +31,7 @@
   $effect(() => {
     if (app.calendarRequest > 0) calendarOpen = true;
   });
-  const shown = $derived(app.doc ?? vault?.canvas ?? vault?.base ?? null);
+  const shown = $derived(app.doc ?? vault?.canvas ?? vault?.base ?? vault?.media ?? null);
   const title = $derived(shown?.title ?? (vault ? vault.name : "Holocron"));
   const subtitle = $derived(shown && vault ? vault.name : "");
 
@@ -147,6 +147,19 @@
       </button>
       <button class="icon-button" title="Graph View (Ctrl+G)" aria-label="Graph View" onclick={() => runCommand("graphView")}>
         <Waypoints size={16} />
+      </button>
+      <button class="icon-button" title="Vault Health Audit" aria-label="Vault Health Audit" onclick={() => runCommand("vaultHealth")}>
+        <HeartPulse size={16} />
+      </button>
+      <button
+        class="icon-button"
+        class:active={Boolean(app.state.alwaysOnTop)}
+        title={app.state.alwaysOnTop ? "Unpin window from top" : "Pin window always on top (Meeting Mode)"}
+        aria-label="Always on top"
+        aria-pressed={Boolean(app.state.alwaysOnTop)}
+        onclick={() => runCommand("toggleAlwaysOnTop")}
+      >
+        {#if app.state.alwaysOnTop}<PinOff size={15} />{:else}<Pin size={15} />{/if}
       </button>
       <button class="icon-button" title="New Note (Ctrl+N)" aria-label="New Note" onclick={() => runCommand("newNote")}>
         <FilePlus2 size={16} />

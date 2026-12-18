@@ -1,11 +1,12 @@
 <!-- The right-hand panel (UI-16..UI-19): the open note's outline, its links and file info. -->
 <script lang="ts">
-  import { FolderOpen, GripVertical, Link2, CornerDownRight, PanelRightClose, Search, CircleX, File, Paperclip, Pencil, TriangleAlert, ExternalLink } from "@lucide/svelte";
+  import { FolderOpen, GripVertical, Link2, CornerDownRight, PanelRightClose, Search, CircleX, File, Paperclip, Pencil, Sparkles, TriangleAlert, ExternalLink } from "@lucide/svelte";
+  import type { RelatedNote } from "@shared/ipc";
   import type { InspectorTab } from "@shared/settings";
   import { dirname } from "@core/paths";
   import { plainText } from "@core/noteParser";
   import { app } from "../../lib/app.svelte";
-  import { editorFor, run } from "../../lib/host";
+  import { call, editorFor, run } from "../../lib/host";
   import { noteDetails } from "../../lib/noteDetails.svelte";
   import Segmented from "../overlays/Segmented.svelte";
   import LinkCards from "./LinkCards.svelte";
@@ -129,6 +130,27 @@
   });
   const folder = $derived(path ? dirname(path) : "");
 
+  // 100% local Rust BM25/tag/graph Related Notes for the Links tab.
+  let relatedNotes = $state<RelatedNote[]>([]);
+  let relatedSeq = 0;
+  $effect(() => {
+    const curPath = path;
+    const rev = app.vault?.indexRevision ?? 0;
+    if (tab !== "links" || !curPath) {
+      relatedNotes = [];
+      return;
+    }
+    void rev;
+    const seq = ++relatedSeq;
+    void call<RelatedNote[] | undefined>("relatedNotes", curPath, 6)
+      .then((res) => {
+        if (seq === relatedSeq) relatedNotes = res ?? [];
+      })
+      .catch(() => {
+        if (seq === relatedSeq) relatedNotes = [];
+      });
+  });
+
   function onOutlineKeydown(event: KeyboardEvent, pos: number) {
     if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
     event.preventDefault();
@@ -251,6 +273,36 @@
                         <span class="ellipsis">{link.target}</span>
                       </span>
                       {#if !link.resolved}<span class="link-detail indent">Not created yet</span>{/if}
+                    </button>
+                  {/each}
+                </div>
+              </section>
+            {/if}
+
+            {#if relatedNotes.length > 0}
+              <section>
+                {@render sectionHeader("Related notes", relatedNotes.length)}
+                <div class="rows">
+                  {#each relatedNotes as rel (rel.path)}
+                    <button
+                      class="link-row outgoing related-row"
+                      title="{rel.path} — click to open (Ctrl+Click for new tab)"
+                      onclick={(e) => run("open", rel.path, e.ctrlKey || e.metaKey)}
+                    >
+                      <span class="link-title">
+                        <Sparkles size={13} />
+                        <span class="ellipsis">{rel.title}</span>
+                      </span>
+                      {#if rel.sharedTags.length > 0 || rel.sharedLinks > 0}
+                        <span class="related-meta indent">
+                          {#each rel.sharedTags.slice(0, 3) as t (t)}
+                            <span class="rel-tag">#{t}</span>
+                          {/each}
+                          {#if rel.sharedLinks > 0}
+                            <span class="rel-links">{rel.sharedLinks} shared {rel.sharedLinks === 1 ? "link" : "links"}</span>
+                          {/if}
+                        </span>
+                      {/if}
                     </button>
                   {/each}
                 </div>
@@ -750,5 +802,26 @@
   .att-btn:hover {
     background: var(--ui-panel);
     color: var(--ui-text);
+  }
+  .related-row .link-title :global(svg) {
+    color: var(--ui-accent);
+  }
+  .related-meta {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
+    margin-top: 2px;
+    font-size: 10.5px;
+    color: var(--ui-text-3);
+  }
+  .rel-tag {
+    padding: 0 5px;
+    border-radius: 4px;
+    background: rgba(var(--ui-accent-rgb), 0.12);
+    color: var(--ui-accent);
+  }
+  .rel-links {
+    color: var(--ui-text-3);
   }
 </style>

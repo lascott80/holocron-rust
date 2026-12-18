@@ -5,7 +5,7 @@
   import { app } from "../../lib/app.svelte";
 
   // The note, or the canvas or base the active tab shows (UI-45, UI-46: their names keep the extension).
-  const path = $derived(app.doc?.path ?? app.vault?.canvas?.path ?? app.vault?.base?.path ?? "");
+  const path = $derived(app.doc?.path ?? app.vault?.canvas?.path ?? app.vault?.base?.path ?? app.vault?.media?.path ?? "");
   const parts = $derived(path.split("/").filter(Boolean));
   const folders = $derived(parts.slice(0, -1));
   const fileName = $derived(isNote(path) ? title(path) : (parts.at(-1) ?? ""));

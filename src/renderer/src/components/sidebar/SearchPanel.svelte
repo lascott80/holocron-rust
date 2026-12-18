@@ -1,7 +1,7 @@
 <!-- The sidebar's Search mode (§9.2, UI-20…UI-23): full-text search across the
      vault, results grouped per note with highlighted snippets. -->
 <script lang="ts">
-  import { ArrowUpDown, ChevronRight, CircleX, Clock, Replace, ReplaceAll, Search } from "@lucide/svelte";
+  import { ArrowUpDown, Check, ChevronRight, CircleX, Clock, Copy, RefreshCw, Replace, ReplaceAll, Search } from "@lucide/svelte";
   import { untrack } from "svelte";
   import { MAX_LINES_PER_NOTE, plainSnippet, type LineMatch, type SearchHit, type SearchOutcome } from "@core/vaultSearch";
   import { app } from "../../lib/app.svelte";
@@ -13,9 +13,47 @@
   const FILTER_CHIPS: { label: string; insert: string; title: string }[] = [
     { label: "tag:", insert: "tag:", title: "Filter by tag" },
     { label: "path:", insert: "path:", title: "Filter by folder path" },
+    { label: "type:pdf", insert: "type:pdf ", title: "Search extracted text inside vault PDFs" },
+    { label: "type:image", insert: "type:image ", title: "Search OCR text from vault screenshots & images" },
     { label: "[prop:]", insert: "[status:]", title: "Filter by frontmatter property" },
     { label: "task:", insert: "task-todo:", title: "Search open tasks" },
   ];
+
+  function mediaBadge(path: string): "PDF" | "OCR" | null {
+    const ext = path.split(".").pop()?.toLowerCase() ?? "";
+    if (ext === "pdf") return "PDF";
+    if (["png", "jpg", "jpeg", "bmp", "webp", "tif", "tiff", "gif", "avif"].includes(ext)) return "OCR";
+    return null;
+  }
+
+  let copiedPath = $state<string | null>(null);
+  async function copyHitOcr(event: MouseEvent, path: string) {
+    event.stopPropagation();
+    try {
+      const txt = await call<string | null>("getAttachmentText", path);
+      if (txt?.trim()) {
+        await navigator.clipboard.writeText(txt.trim());
+        copiedPath = path;
+        setTimeout(() => {
+          if (copiedPath === path) copiedPath = null;
+        }, 1500);
+      }
+    } catch {}
+  }
+
+  // Render search hits in chunks so 200-hit queries keep the sidebar locked at 120fps.
+  let visibleLimit = $state(60);
+  $effect(() => {
+    void outcome.hits;
+    visibleLimit = 60;
+  });
+  const visibleHits = $derived(s.sortedHits.slice(0, visibleLimit));
+  function onResultsScroll(event: Event) {
+    const el = event.currentTarget as HTMLElement;
+    if (visibleLimit < s.sortedHits.length && el.scrollTop + el.clientHeight >= el.scrollHeight - 240) {
+      visibleLimit = Math.min(s.sortedHits.length, visibleLimit + 60);
+    }
+  }
 
   function loadRecent(): string[] {
     try {
@@ -63,6 +101,8 @@
     ["tag:lore", "notes with a tag"],
     ["path:Daily", "notes in a folder"],
     ["file:log", "notes by name"],
+    ["type:pdf invoice", "matches inside vault PDFs"],
+    ["type:image error", "OCR matches inside screenshots"],
   ];
 
   let field = $state<HTMLInputElement>();
@@ -389,20 +429,40 @@
         {/each}
       </dl>
     </details>
+    {#if app.vault}
+      <div class="media-index-bar">
+        <span>
+          {#if app.vault.isIndexingMedia}
+            Indexing PDFs & screenshots locally…
+          {:else}
+            {app.vault.mediaIndexedCount ?? 0} local PDFs/screenshots indexed
+          {/if}
+        </span>
+        <button class="link" title="Re-scan vault PDFs and images locally" disabled={Boolean(app.vault.isIndexingMedia)} onclick={() => run("reIndexMedia")}>
+          <RefreshCw size={11} /> Re-index
+        </button>
+      </div>
+    {/if}
   {:else}
-    <div class="results" class:stale={s.isSearching}>
-      {#each s.sortedHits as hit (hit.path)}
+    <div class="results" class:stale={s.isSearching} onscroll={onResultsScroll}>
+      {#each visibleHits as hit (hit.path)}
         {@const open = !s.collapsed.has(hit.path)}
+        {@const badge = mediaBadge(hit.path)}
         <div class="hit">
           <div class="hit-header">
             <button class="disclosure" class:open aria-label={open ? "Collapse" : "Expand"} aria-expanded={open} onclick={() => toggle(hit)}>
               <ChevronRight size={13} strokeWidth={2.25} />
             </button>
             <button class="hit-title" title={hit.path} onclick={() => reveal(hit, hit.lines[0])}>
+              {#if badge}<span class="media-badge" class:pdf={badge === "PDF"}>{badge}</span>{/if}
               <span class="title">{hit.title}</span>
               {#if hit.matchCount > 0}<span class="count-chip">{hit.matchCount.toLocaleString()}</span>{/if}
             </button>
-            {#if s.replaceOpen && hit.matchCount > 0}
+            {#if badge}
+              <button class="replace-one" title="Copy extracted / OCR text" aria-label="Copy extracted text for {hit.title}" onclick={(e) => void copyHitOcr(e, hit.path)}>
+                {#if copiedPath === hit.path}<Check size={12} />{:else}<Copy size={12} />{/if}
+              </button>
+            {:else if s.replaceOpen && hit.matchCount > 0}
               <button class="replace-one" title="Replace in this note" aria-label="Replace in “{hit.title}”" disabled={replacing} onclick={() => replaceIn(hit.path)}>
                 <Replace size={13} strokeWidth={2} />
               </button>
@@ -772,5 +832,36 @@
     padding: 2px 14px 4px 34px;
     font-size: 11px;
     color: var(--ui-text-3);
+  }
+  .media-badge {
+    flex: none;
+    padding: 1px 5px;
+    border-radius: 4px;
+    font-size: 9.5px;
+    font-weight: 700;
+    letter-spacing: 0.03em;
+    background: rgba(var(--ui-accent-rgb), 0.16);
+    color: var(--ui-accent);
+  }
+  .media-badge.pdf {
+    background: rgba(235, 87, 87, 0.16);
+    color: #ef6b6b;
+  }
+  .media-index-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin: 12px 10px 8px;
+    padding: 7px 9px;
+    border-radius: 7px;
+    background: color-mix(in srgb, var(--ui-chip) 65%, transparent);
+    font-size: 11px;
+    color: var(--ui-text-3);
+  }
+  .media-index-bar .link {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
   }
 </style>

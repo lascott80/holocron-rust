@@ -68,6 +68,10 @@
     {#await import("./BaseView.svelte") then { default: BaseView }}
       <BaseView base={{ path: info.path, title: info.title, revision: info.revision }} reportStats={false} />
     {/await}
+  {:else if info?.kind === "media" && info.path}
+    {#await import("./MediaView.svelte") then { default: MediaView }}
+      <MediaView media={{ path: info.path, title: info.title, kind: info.path.toLowerCase().endsWith(".pdf") ? "pdf" : "image", revision: info.revision }} />
+    {/await}
   {:else}
     <div class="empty">
       <SplitSquareHorizontal size={24} strokeWidth={1.6} />

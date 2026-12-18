@@ -38,13 +38,15 @@ use crate::ipc::Workspace;
 use crate::jump_list;
 use crate::launch_args::LaunchArgs;
 use crate::log;
+use crate::media_index;
 use crate::page_title;
 use crate::snippets;
 use crate::spellcheck;
 use crate::updater;
 use crate::vault::{
     emit_editor_call, emit_editor_call_pane, file_stat_ms, now_ms, open_note, open_vault_async,
-    push_state, push_tree, write_atomic, OpenDoc, PendingAttachmentOp, SharedApp, Tab, ToastAction,
+    push_state, push_tree, spawn_media_reindex, write_atomic, OpenDoc, PendingAttachmentOp,
+    SharedApp, Tab, ToastAction,
 };
 
 #[tauri::command]
@@ -501,7 +503,7 @@ pub async fn holocron_command(
         "open" => {
             if let Some(path) = args.first().and_then(|v| v.as_str()) {
                 let new_tab = args.get(1).and_then(|v| v.as_bool()).unwrap_or(false);
-                if paths::is_note(path) || paths::is_viewer_file(path) {
+                if paths::is_note(path) || paths::is_viewer_file(path) || media_index::media_tab_kind(path).is_some() {
                     open_note(&app, &shared, path, new_tab);
                 } else {
                     let abs_file = shared.lock().vault.as_ref().map(|v| v.abs(path));
@@ -515,6 +517,17 @@ pub async fn holocron_command(
                         v.selection = Some(path.to_string());
                     }
                     push_state(&app, &shared);
+                }
+            }
+            Ok(Value::Null)
+        }
+        "openExternalFile" => {
+            if let Some(path) = args.first().and_then(|v| v.as_str()) {
+                let abs_file = shared.lock().vault.as_ref().map(|v| v.abs(path));
+                if let Some(f) = abs_file {
+                    if f.is_file() {
+                        let _ = app.opener().open_path(f.to_string_lossy().to_string(), None::<&str>);
+                    }
                 }
             }
             Ok(Value::Null)
@@ -811,6 +824,8 @@ pub async fn holocron_command(
                 if paths::is_note(path) || paths::is_viewer_file(path) {
                     open_note(&app, &shared, path, false);
                     emit_editor_call(&app, "reveal", vec![json!(line), json!(from), json!(to)]);
+                } else if media_index::media_tab_kind(path).is_some() {
+                    open_note(&app, &shared, path, false);
                 } else if let Some(abs_file) = shared.lock().vault.as_ref().map(|v| v.abs(path)) {
                     if abs_file.is_file() {
                         let _ = app.opener().open_path(abs_file.to_string_lossy().to_string(), None::<&str>);
@@ -1757,14 +1772,185 @@ pub async fn holocron_command(
         }
         "openAttachment" => {
             if let Some(rel) = args.first().and_then(|v| v.as_str()) {
-                let target = shared.lock().vault.as_ref().map(|v| v.abs(rel));
-                if let Some(p) = target {
-                    if p.exists() {
-                        let _ = app.opener().open_path(p.to_string_lossy().to_string(), None::<&str>);
+                let new_tab = args.get(1).and_then(|v| v.as_bool()).unwrap_or(true);
+                if media_index::media_tab_kind(rel).is_some() {
+                    open_note(&app, &shared, rel, new_tab);
+                } else {
+                    let target = shared.lock().vault.as_ref().map(|v| v.abs(rel));
+                    if let Some(p) = target {
+                        if p.exists() {
+                            let _ = app.opener().open_path(p.to_string_lossy().to_string(), None::<&str>);
+                        }
                     }
                 }
             }
             Ok(Value::Null)
+        }
+        "relatedNotes" => {
+            let path = args.first().and_then(|v| v.as_str()).unwrap_or("");
+            let limit = args.get(1).and_then(|v| v.as_u64()).unwrap_or(6) as usize;
+            let related = {
+                let rt = shared.lock();
+                rt.vault
+                    .as_ref()
+                    .map(|v| v.index.related_notes(path, limit))
+                    .unwrap_or_default()
+            };
+            Ok(serde_json::to_value(related).unwrap())
+        }
+        "vaultHealth" => {
+            let payload = {
+                let rt = shared.lock();
+                if let Some(v) = rt.vault.as_ref() {
+                    let core = v.index.vault_health();
+                    let mut large: Vec<Value> = v
+                        .attachments
+                        .iter()
+                        .filter_map(|rel| {
+                            let size = fs::metadata(v.abs(rel)).ok()?.len();
+                            Some((size, rel))
+                        })
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .map(|(size, rel)| {
+                            json!({
+                                "path": rel,
+                                "name": paths::basename(rel),
+                                "size": size,
+                                "kind": media_index::media_tab_kind(rel).unwrap_or("other"),
+                            })
+                        })
+                        .collect();
+                    large.sort_by(|a, b| {
+                        let sa = a.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+                        let sb = b.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+                        sb.cmp(&sa)
+                    });
+                    large.truncate(15);
+                    json!({
+                        "brokenLinks": core.broken_links,
+                        "orphans": core.orphans,
+                        "duplicateTitles": core.duplicate_titles,
+                        "largestAttachments": large,
+                        "noteCount": core.note_count,
+                        "attachmentCount": v.attachments.len(),
+                        "indexedMediaCount": v.index.attachment_texts.len(),
+                    })
+                } else {
+                    Value::Null
+                }
+            };
+            Ok(payload)
+        }
+        "getAttachmentText" => {
+            let rel = args.first().and_then(|v| v.as_str()).unwrap_or("").to_string();
+            if rel.is_empty() {
+                return Ok(Value::Null);
+            }
+            let cached = {
+                let rt = shared.lock();
+                rt.vault
+                    .as_ref()
+                    .and_then(|v| v.index.attachment_texts.get(&rel).cloned())
+            };
+            if let Some(txt) = cached {
+                return Ok(json!(txt));
+            }
+            let target = shared.lock().vault.as_ref().map(|v| (v.root.clone(), v.abs(&rel)));
+            let Some((root, abs)) = target else {
+                return Ok(Value::Null);
+            };
+            let rel_bg = rel.clone();
+            let extracted = tauri::async_runtime::spawn_blocking(move || {
+                media_index::extract_attachment_text(&rel_bg, &abs)
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some(ref txt) = extracted {
+                let mut rt = shared.lock();
+                if let Some(v) = rt.vault.as_mut() {
+                    if v.root == root {
+                        v.index.attachment_texts.insert(rel, txt.clone());
+                        v.index.rebuild_trigram();
+                        v.index_revision += 1;
+                    }
+                }
+            }
+            Ok(serde_json::to_value(extracted).unwrap())
+        }
+        "reIndexMedia" => {
+            spawn_media_reindex(app, shared, true);
+            Ok(Value::Null)
+        }
+        "quickOpenHeadings" => {
+            let query = args.first().and_then(|v| v.as_str()).unwrap_or("");
+            let limit = args.get(1).and_then(|v| v.as_u64()).unwrap_or(30) as usize;
+            let hits = shared
+                .lock()
+                .vault
+                .as_ref()
+                .map(|v| v.index.search_headings(query, limit))
+                .unwrap_or_default();
+            Ok(serde_json::to_value(hits).unwrap())
+        }
+        "quickOpenMedia" => {
+            let query = args.first().and_then(|v| v.as_str()).unwrap_or("").trim();
+            let limit = args.get(1).and_then(|v| v.as_u64()).unwrap_or(12) as usize;
+            let hits: Vec<Value> = {
+                let rt = shared.lock();
+                let Some(v) = rt.vault.as_ref() else {
+                    return Ok(json!([]));
+                };
+                let mut scored: Vec<(f64, Value)> = v
+                    .attachments
+                    .iter()
+                    .filter_map(|rel| {
+                        let kind = media_index::media_tab_kind(rel)?;
+                        let name = paths::basename(rel);
+                        if query.is_empty() {
+                            return Some((
+                                0.0,
+                                json!({
+                                    "path": rel,
+                                    "name": name,
+                                    "kind": kind,
+                                    "indices": [],
+                                    "hasText": v.index.attachment_texts.contains_key(rel),
+                                }),
+                            ));
+                        }
+                        let m = holocron_core::quick_open::fuzzy_match(query, name)
+                            .or_else(|| holocron_core::quick_open::fuzzy_match(query, rel))?;
+                        Some((
+                            m.score,
+                            json!({
+                                "path": rel,
+                                "name": name,
+                                "kind": kind,
+                                "indices": m.indices,
+                                "hasText": v.index.attachment_texts.contains_key(rel),
+                            }),
+                        ))
+                    })
+                    .collect();
+                scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+                scored.truncate(limit);
+                scored.into_iter().map(|(_, v)| v).collect()
+            };
+            Ok(Value::Array(hits))
+        }
+        "setAlwaysOnTop" => {
+            let on = args.first().and_then(|v| v.as_bool()).unwrap_or(false);
+            let label = args.get(1).and_then(|v| v.as_str()).unwrap_or("main");
+            if let Some(win) = app.get_webview_window(label) {
+                let _ = win.set_always_on_top(on);
+            }
+            if label == "main" {
+                shared.lock().always_on_top = on;
+                push_state(&app, &shared);
+            }
+            Ok(json!(on))
         }
         "replaceInVault" => {
             let query = args.first().and_then(|v| v.as_str()).unwrap_or("");
@@ -3513,7 +3699,7 @@ fn save_pasted_attachment(
         ext
     };
 
-    let link = {
+    let (link, saved_rel, saved_abs, auto_ocr) = {
         let mut rt = shared.lock();
         let settings = rt.settings.clone();
         let with_times = matches!(settings.file_sort.as_str(), "modified" | "created");
@@ -3535,10 +3721,53 @@ fn save_pasted_attachment(
             .filter(|a| paths::basename(a).eq_ignore_ascii_case(paths::basename(&rel)))
             .count()
             <= 1;
-        attachments::attachment_link_syntax(&rel, is_unique)
+        let syntax = attachments::attachment_link_syntax(&rel, is_unique);
+        (syntax, rel, abs, settings.auto_ocr_on_paste)
     };
+
+    // Optional local WinRT OCR callout on pasted screenshots (100% offline).
+    let mut final_insert = link;
+    if media_index::is_ocr_image(&saved_rel) {
+        if auto_ocr {
+            if let Some(ocr_text) = media_index::extract_attachment_text(&saved_rel, &saved_abs) {
+                {
+                    let mut rt = shared.lock();
+                    if let Some(v) = rt.vault.as_mut() {
+                        v.index.attachment_texts.insert(saved_rel.clone(), ocr_text.clone());
+                        v.index.rebuild_trigram();
+                        v.index_revision += 1;
+                    }
+                }
+                let quoted = ocr_text
+                    .lines()
+                    .map(|l| format!("> {l}"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                final_insert = format!("{final_insert}\n\n> [!note]- OCR Text\n{quoted}\n");
+            }
+        } else {
+            // Still index pasted screenshots in the background so they become searchable immediately.
+            let shared_bg = shared.clone();
+            let app_bg = app.clone();
+            let rel_bg = saved_rel.clone();
+            let abs_bg = saved_abs.clone();
+            std::thread::spawn(move || {
+                if let Some(ocr_text) = media_index::extract_attachment_text(&rel_bg, &abs_bg) {
+                    let mut rt = shared_bg.lock();
+                    if let Some(v) = rt.vault.as_mut() {
+                        v.index.attachment_texts.insert(rel_bg, ocr_text);
+                        v.index.rebuild_trigram();
+                        v.index_revision += 1;
+                    }
+                    drop(rt);
+                    push_state(&app_bg, &shared_bg);
+                }
+            });
+        }
+    }
+
     push_state(app, shared);
-    Some(link)
+    Some(final_insert)
 }
 
 fn rename_vault_attachment(

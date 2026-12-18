@@ -63,6 +63,50 @@ export interface BaseTabView {
   revision: number;
 }
 
+/** A PDF or image attachment displayed natively in-app in a Holocron tab or split pane. */
+export interface MediaTabView {
+  path: string;
+  title: string;
+  kind: "pdf" | "image";
+  revision: number;
+}
+
+export interface RelatedNote {
+  path: string;
+  title: string;
+  score: number;
+  sharedTags: string[];
+  sharedLinks: number;
+}
+
+export interface VaultHealth {
+  brokenLinks: { target: string; sources: string[] }[];
+  orphans: string[];
+  duplicateTitles: { title: string; paths: string[] }[];
+  largestAttachments: { path: string; name: string; size: number; kind: string }[];
+  noteCount: number;
+  attachmentCount: number;
+  indexedMediaCount: number;
+}
+
+export interface HeadingHit {
+  path: string;
+  title: string;
+  heading: string;
+  level: number;
+  line: number;
+  indices: number[];
+  score: number;
+}
+
+export interface QuickOpenMediaHit {
+  path: string;
+  name: string;
+  kind: "pdf" | "image";
+  indices: number[];
+  hasText: boolean;
+}
+
 /** One note as a base's table or cards show it (UI-46): see `BaseRow` in src/core/base.ts. */
 export interface BaseRowsResult {
   rows: BaseRow[];
@@ -85,8 +129,8 @@ export interface PaneInfo {
   title: string;
   isDirty: boolean;
   hasWarning: boolean;
-  /** "note": an editor; "canvas": the canvas viewer; "base": the Base view; "empty": nothing yet. */
-  kind: "note" | "canvas" | "base" | "empty";
+  /** "note": an editor; "canvas": the canvas viewer; "base": the Base view; "media": PDF/image; "empty": nothing yet. */
+  kind: "note" | "canvas" | "base" | "media" | "empty";
   /** Bumped when a canvas or base on show changes on disk (UI-45, UI-46). */
   revision: number;
 }
@@ -176,10 +220,14 @@ export interface VaultView {
   canvas: CanvasTabView | null;
   /** The base the active tab shows (then `doc` is null), UI-46. */
   base: BaseTabView | null;
+  /** The PDF or image attachment the active tab shows (then `doc` is null). */
+  media?: MediaTabView | null;
   conflict: ConflictView | null;
   /** Template note paths, sorted by name. */
   templates: string[];
   isIndexing: boolean;
+  isIndexingMedia?: boolean;
+  mediaIndexedCount?: number;
   /** Every frontmatter key in the vault with its counts and values (IDX-07), by count then name. */
   properties: PropertySummary[];
 }
@@ -237,6 +285,7 @@ export interface AppState {
   errorMessage: string | null;
   version: string;
   isDark: boolean;
+  alwaysOnTop?: boolean;
   /** Auto-update (src/main/updater.ts). */
   update: UpdateView;
   /** Quick capture's system-wide shortcut (src/main/capture.ts). */

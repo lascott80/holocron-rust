@@ -847,6 +847,12 @@
             layout,
             "Each note’s files go in a subfolder that moves with the note. File › Organise Attachments… sorts existing files.",
           )}
+          {@render switchRow(
+            "Insert collapsed OCR text callout when pasting screenshots",
+            Boolean(s.autoOcrOnPaste),
+            (value: boolean) => app.setSetting("autoOcrOnPaste", value),
+            "Runs Windows’ built-in offline OCR locally on pasted screenshots and appends a collapsed > [!note]- OCR Text block underneath. Pasted images are always indexed for search locally either way.",
+          )}
         </div>
       {:else if tab === "hotkeys"}
         <div class="hotkeys-toolbar">

@@ -77,6 +77,8 @@ export interface Settings {
   wordGoal: number;
   attachmentFolder: string;
   attachmentLayout: AttachmentLayout;
+  /** Automatically run local Windows OCR when pasting screenshots and insert a collapsed OCR callout. */
+  autoOcrOnPaste: boolean;
   templatesFolder: string;
   dailyNoteFolder: string;
   dailyNoteFormat: string;
@@ -154,6 +156,7 @@ export const defaultSettings: Settings = {
   wordGoal: 0,
   attachmentFolder: "Attachments",
   attachmentLayout: "perNote",
+  autoOcrOnPaste: false,
   templatesFolder: "Templates",
   dailyNoteFolder: "Daily",
   dailyNoteFormat: "YYYY-MM-DD",

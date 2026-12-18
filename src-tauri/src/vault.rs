@@ -112,6 +112,7 @@ pub struct Vault {
     pub canvas_revision: u64,
     pub base_revision: u64,
     pub is_indexing: bool,
+    pub is_indexing_media: bool,
     pub editor_ready: bool,
     pub pending_editor_doc: Option<(Option<String>, Option<String>)>,
     /// Tracks recent `old_rel -> new_rel` renames so in-flight editor `change` IPCs
@@ -187,6 +188,7 @@ impl Vault {
             canvas_revision: 0,
             base_revision: 0,
             is_indexing: true,
+            is_indexing_media: false,
             editor_ready: false,
             pending_editor_doc: None,
             recently_renamed: HashMap::new(),
@@ -382,6 +384,13 @@ impl Vault {
                     false,
                     self.base_revision,
                 ),
+                Some(p) if media_index::media_tab_kind(p).is_some() => (
+                    paths::basename(p).to_string(),
+                    "media".to_string(),
+                    false,
+                    false,
+                    self.tree_revision,
+                ),
                 Some(p) => {
                     let d = self.documents.get(p);
                     (
@@ -431,6 +440,16 @@ impl Vault {
             })
         });
 
+        let media = active_path.and_then(|p| {
+            let kind = media_index::media_tab_kind(p)?;
+            Some(json!({
+                "path": p,
+                "title": paths::basename(p),
+                "kind": kind,
+                "revision": self.tree_revision,
+            }))
+        });
+
         let templates_prefix = if settings.templates_folder.is_empty() {
             None
         } else {
@@ -476,9 +495,12 @@ impl Vault {
             doc,
             canvas,
             base,
+            media,
             conflict,
             templates,
             is_indexing: self.is_indexing,
+            is_indexing_media: self.is_indexing_media,
+            media_indexed_count: self.index.attachment_texts.len(),
             properties: self.property_summary(),
         }
     }
@@ -610,6 +632,7 @@ pub struct AppRuntime {
     pub spelling: SpellingView,
     pub updater: UpdaterState,
     pub os_is_dark: bool,
+    pub always_on_top: bool,
     pub launched_at: Instant,
 }
 
@@ -653,6 +676,7 @@ impl AppRuntime {
             },
             updater: UpdaterState::new(),
             os_is_dark: true,
+            always_on_top: false,
             launched_at,
         }
     }
@@ -698,6 +722,7 @@ impl AppRuntime {
             error_message: self.error_message.clone(),
             version: env!("CARGO_PKG_VERSION").to_string(),
             is_dark: self.is_dark(),
+            always_on_top: self.always_on_top,
             update: self.updater.view.clone(),
             quick_capture: self.quick_capture_status.clone(),
             spelling: self.spelling.clone(),
@@ -908,53 +933,108 @@ pub fn open_vault_async(app: AppHandle, shared: SharedApp, root_str: String) {
 
         // Background 100% local PDF + Windows OCR indexing for vault attachments (zero startup impact!).
         if !attachment_paths.is_empty() {
-            let t_media = Instant::now();
-            let mut extracted_all: HashMap<String, String> = HashMap::new();
-            let mut newly_extracted: Vec<(String, String)> = Vec::new();
-            let mut media_hits = 0usize;
+            run_media_index_job(&app_bg, &shared_bg, &root, &cache_dir, attachment_paths, false);
+        }
+    });
+}
 
-            for rel in &attachment_paths {
-                if !media_index::is_indexable_pdf(rel) && !media_index::is_ocr_image(rel) {
-                    continue;
-                }
-                let full = root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
-                if let Some(cached_text) = cache.get_media_if_current(rel, &full) {
-                    media_hits += 1;
-                    if !cached_text.is_empty() {
-                        extracted_all.insert(rel.clone(), cached_text);
-                    }
-                } else {
-                    let text = media_index::extract_attachment_text(rel, &full).unwrap_or_default();
-                    newly_extracted.push((rel.clone(), text.clone()));
-                    if !text.is_empty() {
-                        extracted_all.insert(rel.clone(), text);
-                    }
-                }
+/// Runs 100% local PDF + Windows OCR indexing for vault attachments on a background thread.
+pub fn spawn_media_reindex(app: AppHandle, shared: SharedApp, force: bool) {
+    let info = {
+        let rt = shared.lock();
+        rt.vault
+            .as_ref()
+            .map(|v| (v.root.clone(), rt.cache_dir(), v.attachments.clone()))
+    };
+    let Some((root, cache_dir, attachments)) = info else { return };
+    std::thread::spawn(move || {
+        run_media_index_job(&app, &shared, &root, &cache_dir, attachments, force);
+    });
+}
+
+fn run_media_index_job(
+    app_bg: &AppHandle,
+    shared_bg: &SharedApp,
+    root: &Path,
+    cache_dir: &Path,
+    attachment_paths: Vec<String>,
+    force: bool,
+) {
+    {
+        let mut rt = shared_bg.lock();
+        if let Some(v) = rt.vault.as_mut() {
+            if v.root == root {
+                v.is_indexing_media = true;
             }
+        }
+    }
+    push_state(app_bg, shared_bg);
 
-            if !newly_extracted.is_empty() {
-                let present_att: std::collections::HashSet<String> =
-                    attachment_paths.into_iter().collect();
-                cache.update_media_batch(&root, &newly_extracted, &present_att);
+    let cache = IncrementalCache::open(cache_dir, root);
+    let t_media = Instant::now();
+    let mut extracted_all: HashMap<String, String> = HashMap::new();
+    let mut newly_extracted: Vec<(String, String)> = Vec::new();
+    let mut media_hits = 0usize;
+
+    for rel in &attachment_paths {
+        if !media_index::is_indexable_pdf(rel) && !media_index::is_ocr_image(rel) {
+            continue;
+        }
+        let full = root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+        if !force {
+            if let Some(cached_text) = cache.get_media_if_current(rel, &full) {
+                media_hits += 1;
+                if !cached_text.is_empty() {
+                    extracted_all.insert(rel.clone(), cached_text);
+                }
+                continue;
             }
+        }
+        let text = media_index::extract_attachment_text(rel, &full).unwrap_or_default();
+        newly_extracted.push((rel.clone(), text.clone()));
+        if !text.is_empty() {
+            extracted_all.insert(rel.clone(), text);
+        }
+    }
 
-            let media_count = extracted_all.len();
-            if media_count > 0 {
-                let mut rt = shared_bg.lock();
-                if let Some(vault) = rt.vault.as_mut() {
-                    if vault.root == root {
-                        vault.index.set_attachment_texts(extracted_all);
-                        vault.index_revision += 1;
-                        log::info(&format!(
-                            "indexed {media_count} PDFs/images ({media_hits} cached, {} newly extracted) in {}ms",
-                            newly_extracted.len(),
+    if !newly_extracted.is_empty() {
+        let present_att: std::collections::HashSet<String> =
+            attachment_paths.into_iter().collect();
+        cache.update_media_batch(root, &newly_extracted, &present_att);
+    }
+
+    let media_count = extracted_all.len();
+    {
+        let mut rt = shared_bg.lock();
+        if let Some(vault) = rt.vault.as_mut() {
+            if vault.root == root {
+                vault.is_indexing_media = false;
+                if media_count > 0 || force {
+                    vault.index.set_attachment_texts(extracted_all);
+                    vault.index_revision += 1;
+                }
+                if force {
+                    vault.show_toast(
+                        format!(
+                            "Indexed {media_count} PDF{}/image{} locally in {}ms",
+                            if media_count == 1 { "" } else { "s" },
+                            if media_count == 1 { "" } else { "s" },
                             t_media.elapsed().as_millis()
-                        ));
-                    }
+                        ),
+                        false,
+                    );
+                }
+                if media_count > 0 {
+                    log::info(&format!(
+                        "indexed {media_count} PDFs/images ({media_hits} cached, {} newly extracted) in {}ms",
+                        newly_extracted.len(),
+                        t_media.elapsed().as_millis()
+                    ));
                 }
             }
         }
-    });
+    }
+    push_state(app_bg, shared_bg);
 }
 
 fn start_watcher(app: &AppHandle, shared: &SharedApp, root: PathBuf) {

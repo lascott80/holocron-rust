@@ -16,6 +16,18 @@ pub fn is_ocr_image(rel: &str) -> bool {
     matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "bmp" | "webp" | "tif" | "tiff")
 }
 
+/// Returns `"pdf"` or `"image"` for vault attachments that Holocron can display in-app.
+pub fn media_tab_kind(rel: &str) -> Option<&'static str> {
+    if is_indexable_pdf(rel) {
+        return Some("pdf");
+    }
+    let ext = rel.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp" | "avif" | "ico" | "tif" | "tiff") {
+        return Some("image");
+    }
+    None
+}
+
 /// Extracts searchable text from a PDF or image file locally, returning `None` if unsupported or empty.
 pub fn extract_attachment_text(rel: &str, full_path: &Path) -> Option<String> {
     let meta = std::fs::metadata(full_path).ok()?;
@@ -36,12 +48,23 @@ pub fn extract_attachment_text(rel: &str, full_path: &Path) -> Option<String> {
 
 fn extract_pdf_text(path: &Path) -> Option<String> {
     let doc = lopdf::Document::load(path).ok()?;
-    let pages: Vec<u32> = doc.get_pages().keys().copied().collect();
+    let mut pages: Vec<u32> = doc.get_pages().keys().copied().collect();
     if pages.is_empty() {
         return None;
     }
-    let raw = doc.extract_text(&pages).ok()?;
-    normalize_extracted(&raw)
+    pages.sort_unstable();
+    let mut labeled_lines = Vec::new();
+    for page_num in pages {
+        if let Ok(page_text) = doc.extract_text(&[page_num]) {
+            for line in page_text.lines().map(|l| l.trim()).filter(|l| !l.is_empty()) {
+                labeled_lines.push(format!("[Page {page_num}] {line}"));
+            }
+        }
+    }
+    if labeled_lines.is_empty() {
+        return None;
+    }
+    normalize_extracted(&labeled_lines.join("\n"))
 }
 
 fn normalize_extracted(raw: &str) -> Option<String> {

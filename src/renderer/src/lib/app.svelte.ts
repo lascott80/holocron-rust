@@ -65,6 +65,7 @@ class AppStore {
   renamingAttachment = $state<string | null>(null);
   /** Graph view (UI-42): open, and what it showed last time. */
   graphOpen = $state(false);
+  vaultHealthOpen = $state(false);
   graphScope = $state<"vault" | "local">("vault");
   graphDepth = $state(1);
   /** Cursor and selection in the editor (status bar). */

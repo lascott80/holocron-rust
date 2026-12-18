@@ -2,28 +2,59 @@
      grouped by note. Ticking a box toggles it in the note; clicking the text
      reveals the line. A filter box narrows by text or, with "#tag", by tag. -->
 <script lang="ts">
-  import { Check, CheckCircle2, ChevronRight, ChevronsDownUp, ChevronsUpDown, CircleX, ListChecks } from "@lucide/svelte";
+  import { Calendar, Check, CheckCircle2, ChevronRight, ChevronsDownUp, ChevronsUpDown, CircleX, Folder, ListChecks } from "@lucide/svelte";
   import { SvelteSet } from "svelte/reactivity";
   import type { NoteTasks } from "@core/vaultIndex";
   import { plainText } from "@core/noteParser";
+  import { dirname } from "@core/paths";
   import { app } from "../../lib/app.svelte";
   import { call, run } from "../../lib/host";
 
-  type DisplayNoteTasks = Omit<NoteTasks, "tasks"> & {
-    tasks: (NoteTasks["tasks"][number] & { label: string })[];
+  type TaskWithMeta = NoteTasks["tasks"][number] & {
+    label: string;
+    due: string | null;
+    dueKind: "overdue" | "today" | "upcoming" | null;
   };
-  type StatusFilter = "open" | "important" | "partial" | "all";
+  type DisplayNoteTasks = Omit<NoteTasks, "tasks"> & {
+    folder: string;
+    tasks: TaskWithMeta[];
+  };
+  type StatusFilter = "open" | "today" | "overdue" | "upcoming" | "important" | "partial" | "all";
+
+  const DUE_RE = /(?:@due\((\d{4}-\d{2}-\d{2})\)|\bdue:(\d{4}-\d{2}-\d{2})\b|📅\s*(\d{4}-\d{2}-\d{2}))/i;
+
+  function todayIso(): string {
+    const d = new Date();
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, "0");
+    const day = String(d.getDate()).padStart(2, "0");
+    return `${y}-${m}-${day}`;
+  }
+
+  function extractDue(text: string): { due: string | null; dueKind: "overdue" | "today" | "upcoming" | null } {
+    const m = DUE_RE.exec(text);
+    const iso = m?.[1] ?? m?.[2] ?? m?.[3] ?? null;
+    if (!iso) return { due: null, dueKind: null };
+    const today = todayIso();
+    if (iso < today) return { due: iso, dueKind: "overdue" };
+    if (iso === today) return { due: iso, dueKind: "today" };
+    return { due: iso, dueKind: "upcoming" };
+  }
 
   let notes = $state<DisplayNoteTasks[]>([]);
   let request = 0;
   let filter = $state("");
   let statusFilter = $state<StatusFilter>("open");
+  let groupByFolder = $state(false);
   const includeDone = $derived(statusFilter === "all");
   let field = $state<HTMLInputElement>();
   const collapsed = new SvelteSet<string>();
 
   const statusChips: { id: StatusFilter; label: string }[] = [
     { id: "open", label: "Open" },
+    { id: "today", label: "Today" },
+    { id: "overdue", label: "Overdue" },
+    { id: "upcoming", label: "Upcoming" },
     { id: "important", label: "Important" },
     { id: "partial", label: "In progress" },
     { id: "all", label: "All" },
@@ -58,7 +89,12 @@
           if (id === request) {
             notes = (result ?? []).map((note) => ({
               ...note,
-              tasks: note.tasks.map((task) => ({ ...task, label: plainText(task.text) || "(empty)" })),
+              folder: dirname(note.path) || "Vault root",
+              tasks: note.tasks.map((task) => ({
+                ...task,
+                label: plainText(task.text) || "(empty)",
+                ...extractDue(task.text),
+              })),
             }));
           }
         })
@@ -78,6 +114,9 @@
       .map((note) => {
         const noteMatches = words.length === 0 || words.every((word) => note.title.toLowerCase().includes(word));
         const tasks = note.tasks.filter((task) => {
+          if (statusFilter === "today" && (task.done || task.dueKind !== "today")) return false;
+          if (statusFilter === "overdue" && (task.done || task.dueKind !== "overdue")) return false;
+          if (statusFilter === "upcoming" && (task.done || task.dueKind !== "upcoming")) return false;
           if (statusFilter === "important" && task.status !== "!") return false;
           if (statusFilter === "partial" && task.status !== "/") return false;
           if (!noteMatches && !words.every((word) => task.text.toLowerCase().includes(word))) return false;
@@ -89,6 +128,20 @@
   });
 
   const allCollapsed = $derived(shown.length > 0 && shown.every((note) => collapsed.has(note.path)));
+
+  const groupedByFolder = $derived.by(() => {
+    const map = new Map<string, DisplayNoteTasks[]>();
+    for (const note of shown) {
+      const list = map.get(note.folder) ?? [];
+      list.push(note);
+      map.set(note.folder, list);
+    }
+    return [...map.entries()].sort((a, b) => a[0].localeCompare(b[0]));
+  });
+
+  const displayGroups = $derived.by((): [string, DisplayNoteTasks[]][] =>
+    groupByFolder ? groupedByFolder : [["", shown]],
+  );
 
   function toggleAllCollapsed() {
     if (allCollapsed) collapsed.clear();
@@ -155,16 +208,28 @@
 
   <div class="summary-row">
     <span class="summary">{summary}</span>
-    {#if shown.length > 1}
+    <div class="summary-actions">
       <button
         class="collapse-all"
-        title={allCollapsed ? "Expand all notes" : "Collapse all notes"}
-        aria-label={allCollapsed ? "Expand all notes" : "Collapse all notes"}
-        onclick={toggleAllCollapsed}
+        class:active={groupByFolder}
+        title={groupByFolder ? "Grouped by folder — click to list by note" : "Group tasks by folder"}
+        aria-label="Group tasks by folder"
+        aria-pressed={groupByFolder}
+        onclick={() => (groupByFolder = !groupByFolder)}
       >
-        {#if allCollapsed}<ChevronsUpDown size={13} />{:else}<ChevronsDownUp size={13} />{/if}
+        <Folder size={13} />
       </button>
-    {/if}
+      {#if shown.length > 1}
+        <button
+          class="collapse-all"
+          title={allCollapsed ? "Expand all notes" : "Collapse all notes"}
+          aria-label={allCollapsed ? "Expand all notes" : "Collapse all notes"}
+          onclick={toggleAllCollapsed}
+        >
+          {#if allCollapsed}<ChevronsUpDown size={13} />{:else}<ChevronsDownUp size={13} />{/if}
+        </button>
+      {/if}
+    </div>
   </div>
 
   <div class="list">
@@ -175,42 +240,54 @@
         <span class="empty-hint">{filter.trim() || statusFilter !== "open" ? "Try clearing your filter." : "Open checklist items across your vault appear here."}</span>
       </div>
     {/if}
-    {#each shown as note (note.path)}
-      {@const open = !collapsed.has(note.path)}
-      {@const doneCount = note.total - note.open}
-      {@const donePct = note.total > 0 ? Math.round((doneCount / note.total) * 100) : 0}
-      <div class="note">
-        <div class="note-header">
-          <button class="disclosure" class:open aria-label={open ? "Collapse" : "Expand"} aria-expanded={open} onclick={() => toggleNote(note.path)}>
-            <ChevronRight size={13} strokeWidth={2.25} />
-          </button>
-          <button class="note-title" title={note.path} onclick={() => run("open", note.path, false)}>
-            <span class="title">{note.title}</span>
-            {#if note.total > 0 && doneCount > 0}
-              <span class="note-progress" title="{doneCount} of {note.total} done"><span class="note-progress-fill" style:width="{donePct}%"></span></span>
-            {/if}
-            <span class="count-chip">{note.open}{note.total !== note.open ? `/${note.total}` : ""}</span>
-          </button>
+    {#each displayGroups as [folderLabel, groupNotes] (folderLabel)}
+      {#if groupByFolder && folderLabel}
+        <div class="folder-heading"><Folder size={11} /> {folderLabel}</div>
+      {/if}
+      {#each groupNotes as note (note.path)}
+        {@const open = !collapsed.has(note.path)}
+        {@const doneCount = note.total - note.open}
+        {@const donePct = note.total > 0 ? Math.round((doneCount / note.total) * 100) : 0}
+        <div class="note">
+          <div class="note-header">
+            <button class="disclosure" class:open aria-label={open ? "Collapse" : "Expand"} aria-expanded={open} onclick={() => toggleNote(note.path)}>
+              <ChevronRight size={13} strokeWidth={2.25} />
+            </button>
+            <button class="note-title" title={note.path} onclick={() => run("open", note.path, false)}>
+              <span class="title">{note.title}</span>
+              {#if note.total > 0 && doneCount > 0}
+                <span class="note-progress" title="{doneCount} of {note.total} done"><span class="note-progress-fill" style:width="{donePct}%"></span></span>
+              {/if}
+              <span class="count-chip">{note.open}{note.total !== note.open ? `/${note.total}` : ""}</span>
+            </button>
+          </div>
+          {#if open}
+            {#each note.tasks as task (task.line)}
+              <div class="task" class:done={task.done} style:padding-left="{30 + Math.min(task.indent, 12) * 6}px">
+                <button
+                  class="box"
+                  class:custom={!task.done && task.status !== " "}
+                  role="checkbox"
+                  aria-checked={task.done}
+                  aria-label={task.done ? "Mark as not done" : "Mark as done"}
+                  title={task.status !== " " && !task.done ? `Status [${task.status}] — click to complete` : task.done ? "Done — click to reopen" : "Click to complete"}
+                  onclick={() => toggle(note, task.line)}
+                >
+                  {#if task.done}<Check size={11} strokeWidth={2.8} />{:else if task.status !== " "}{task.status}{/if}
+                </button>
+                <button class="text" title="Line {task.line}" onclick={() => reveal(note, task.line)}>
+                  <span>{task.label}</span>
+                  {#if task.due}
+                    <span class="due-pill" class:overdue={!task.done && task.dueKind === "overdue"} class:today={!task.done && task.dueKind === "today"}>
+                      <Calendar size={10} /> {task.dueKind === "today" ? "Today" : task.due}
+                    </span>
+                  {/if}
+                </button>
+              </div>
+            {/each}
+          {/if}
         </div>
-        {#if open}
-          {#each note.tasks as task (task.line)}
-            <div class="task" class:done={task.done} style:padding-left="{30 + Math.min(task.indent, 12) * 6}px">
-              <button
-                class="box"
-                class:custom={!task.done && task.status !== " "}
-                role="checkbox"
-                aria-checked={task.done}
-                aria-label={task.done ? "Mark as not done" : "Mark as done"}
-                title={task.status !== " " && !task.done ? `Status [${task.status}] — click to complete` : task.done ? "Done — click to reopen" : "Click to complete"}
-                onclick={() => toggle(note, task.line)}
-              >
-                {#if task.done}<Check size={11} strokeWidth={2.8} />{:else if task.status !== " "}{task.status}{/if}
-              </button>
-              <button class="text" title="Line {task.line}" onclick={() => reveal(note, task.line)}>{task.label}</button>
-            </div>
-          {/each}
-        {/if}
-      </div>
+      {/each}
     {/each}
   </div>
 </div>
@@ -495,5 +572,46 @@
   .done .text {
     color: var(--ui-text-3);
     text-decoration: line-through;
+  }
+  .summary-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+  }
+  .collapse-all.active {
+    color: var(--ui-accent);
+  }
+  .folder-heading {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    padding: 8px 12px 2px;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--ui-text-3);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+  }
+  .due-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    margin-left: 6px;
+    padding: 0 5px;
+    border-radius: 4px;
+    font-size: 10.5px;
+    background: var(--ui-chip);
+    color: var(--ui-text-2);
+    vertical-align: middle;
+  }
+  .due-pill.today {
+    background: rgba(var(--ui-accent-rgb), 0.16);
+    color: var(--ui-accent);
+    font-weight: 600;
+  }
+  .due-pill.overdue {
+    background: rgba(235, 87, 87, 0.16);
+    color: #ef6b6b;
+    font-weight: 600;
   }
 </style>

@@ -14,20 +14,21 @@ A vault is an ordinary folder of `.md` files with zero cloud sync and zero lock-
 
 ## Why Rust + Tauri v2?
 
-| Metric | Electron (`holocron-win`) | Holocron Rust (`v0.2.0`) |
+| Metric | Electron (`holocron-win`) | Holocron Rust (`v0.3.0`) |
 | --- | --- | --- |
-| Windows installer (NSIS) | ~233 MB | **4.91 MB** |
-| Standalone binary | ~180 MB unpacked | **9.23 MB** |
+| Windows installer (NSIS) | ~233 MB | **~4.9 MB** |
+| Standalone binary | ~180 MB unpacked | **~9.3 MB** |
 | Cold startup (setup / vault indexed) | ~1,800 ms | **~202 ms / ~218 ms** |
 | Idle memory footprint | ~180–350 MB | **~45 MB** |
 
-## Highlights (`v0.2.0`)
+## Highlights (`v0.3.0`)
 
-- **100% Local PDF & Screenshot Search:** Extracts text from vault PDFs using pure-Rust `lopdf` and indexes pasted screenshots/images offline with Windows' built-in WinRT OCR (`Windows.Media.Ocr`) — nothing ever leaves your vault folder.
-- **Built for 50k+ Notes:** Incremental `redb` cache (`notes_v1` + `media_text_v1`) with single-note O(1) updates, trigram candidate pre-filtering, and BM25 relevance ranking.
-- **Deep Links & File Associations:** Supports `holocron://open?vault=...&file=...`, `holocron://today`, `holocron://new-note`, and `holocron://capture`, plus `.md` / `.markdown` file associations and CLI flags (`--open`, `--new-note`, `--today`, `--capture`, `--hidden`).
-- **Windows & Linux Builds:** Automated GitHub Actions releases for Windows (`x64` & `arm64` NSIS installers) and Linux (`.deb` & `.AppImage`).
-- **Full Feature Parity:** Live preview CodeMirror 6 editor (tables, callouts, KaTeX math, Mermaid diagrams, Canvas & Bases), backlinks, unlinked mentions, local & global d3-force graph, split panes, stacked tabs, workspaces, 3-way external merge, version history, CSS snippets, attachment hygiene, Quick Capture (`Win+Alt+N`), native Windows spellcheck, Jump List, WebView2 PDF/HTML export, and GitHub Releases auto-updater.
+- **In-App PDF & Image Viewer + Local OCR Tools:** Open PDFs and screenshots directly in Holocron tabs or split panes with zoom, an on-demand local **Extracted / OCR Text** drawer, one-click **Copy Text**, `type:pdf` / `type:image` search filters & page-labeled PDF snippets, and an optional **Auto-OCR on pasted screenshots** collapsed callout (`> [!note]- OCR Text`). Everything runs 100% locally using pure-Rust `lopdf` and Windows' built-in WinRT OCR (`Windows.Media.Ocr`) — nothing ever leaves your vault folder.
+- **Offline Related Notes & Vault Health Audit:** Pure-Rust BM25 + shared-tag/link **Related Notes** in the right inspector (`<5 ms`, zero AI downloads) and a one-click **Vault Health** modal surfacing broken wikilinks, orphan notes, duplicate titles, and largest attachments.
+- **Upgraded Tasks Dashboard & Meeting Mode:** Due-date parsing (`@due(YYYY-MM-DD)`, `due:YYYY-MM-DD`, `📅 YYYY-MM-DD`), **Today / Overdue / Upcoming** filter chips, **Group by Folder** view, and **Always-on-Top** pinning for both the main window and Quick Capture.
+- **Unified Quick Switcher (`Ctrl+O`):** Fuzzy-search notes, PDFs/images, `#tags`, `##headings` (jumping straight to the heading line), and `>` commands with a live side-by-side preview pane.
+- **Built for 50k+ Notes:** Incremental `redb` cache (`notes_v1` + `media_text_v1`), trigram pre-filtering & BM25 ranking, virtualized file tree, chunked search results, and on-demand lazy loading for Mermaid / KaTeX / Graph / Media views.
+- **Deep Links, File Associations & Cross-Platform Builds:** `holocron://` deep links (`open`, `today`, `new-note`, `capture`), `.md` / `.markdown` file associations, and automated Windows (`x64` & `arm64` NSIS) + Linux (`.deb` & `.AppImage`) releases.
 
 ## Architecture
 
