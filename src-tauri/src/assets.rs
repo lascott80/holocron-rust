@@ -41,16 +41,26 @@ pub fn parse_asset_url(raw: &str) -> Option<(String, String, String)> {
 }
 
 pub fn resolve_asset_path(root: &Path, kind: &str, target: &str, from: &str, attachments: &[String]) -> Option<PathBuf> {
-    if let Some(rel) = holocron_core::attachments::resolve_attachment(target, from, attachments) {
+    let trimmed = target.replace('\\', "/");
+    let clean = trimmed.trim_start_matches('/');
+    if clean.is_empty() {
+        return None;
+    }
+    if let Some(rel) = holocron_core::attachments::resolve_attachment(clean, from, attachments) {
         let p = root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
         if p.is_file() {
-            return p.canonicalize().ok();
+            if let Some(confined) = confine_to_vault(root, &p) {
+                return Some(confined);
+            }
         }
     }
-    resolve_confined(root, kind, target, from)
+    resolve_confined(root, kind, clean, from)
 }
 
-pub fn handle_asset_request(vault_root: Option<PathBuf>, request: Request<Vec<u8>>) -> Response<Vec<u8>> {
+pub fn handle_asset_request(
+    vault_info: Option<(PathBuf, Vec<String>)>,
+    request: Request<Vec<u8>>,
+) -> Response<Vec<u8>> {
     let not_found = || {
         Response::builder()
             .status(StatusCode::NOT_FOUND)
@@ -59,7 +69,7 @@ pub fn handle_asset_request(vault_root: Option<PathBuf>, request: Request<Vec<u8
             .unwrap()
     };
 
-    let Some(root) = vault_root else {
+    let Some((root, attachments)) = vault_info else {
         return not_found();
     };
 
@@ -85,7 +95,7 @@ pub fn handle_asset_request(vault_root: Option<PathBuf>, request: Request<Vec<u8
         })
         .unwrap_or_default();
 
-    let Some(file_path) = resolve_confined(&root, kind, &target, &from) else {
+    let Some(file_path) = resolve_asset_path(&root, kind, &target, &from, &attachments) else {
         return not_found();
     };
 
@@ -132,13 +142,13 @@ pub fn handle_asset_request(vault_root: Option<PathBuf>, request: Request<Vec<u8
 }
 
 fn resolve_confined(root: &Path, kind: &str, target: &str, from: &str) -> Option<PathBuf> {
-    let clean_target = target.replace('\\', "/");
+    let clean_target = target.replace('\\', "/").trim_start_matches('/').to_string();
     if clean_target.is_empty() {
         return None;
     }
 
+    let base_dir = holocron_core::paths::dirname(from);
     let candidate = if kind == "relative" {
-        let base_dir = holocron_core::paths::dirname(from);
         let joined = if base_dir.is_empty() {
             root.join(&clean_target)
         } else {
@@ -147,24 +157,47 @@ fn resolve_confined(root: &Path, kind: &str, target: &str, from: &str) -> Option
         if joined.is_file() {
             Some(joined)
         } else {
-            Some(root.join(&clean_target))
+            let direct = root.join(&clean_target);
+            if direct.is_file() { Some(direct) } else { None }
         }
     } else {
         let direct = root.join(&clean_target);
         if direct.is_file() {
             Some(direct)
         } else {
-            // Fall back to searching Attachments/ for bare filenames.
-            let att = root.join("Attachments").join(&clean_target);
-            if att.is_file() {
-                Some(att)
-            } else {
-                None
+            // Check note's folder, Attachments/<noteStem>/, and Attachments/.
+            let mut found = None;
+            if !base_dir.is_empty() {
+                let beside = root.join(base_dir).join(&clean_target);
+                if beside.is_file() {
+                    found = Some(beside);
+                }
             }
+            if found.is_none() && !from.is_empty() {
+                let (stem_clean, _) = holocron_core::attachments::sanitize_attachment_name(
+                    holocron_core::paths::stem(from),
+                    "Note",
+                );
+                let per_note = root.join("Attachments").join(&stem_clean).join(&clean_target);
+                if per_note.is_file() {
+                    found = Some(per_note);
+                }
+            }
+            if found.is_none() {
+                let att = root.join("Attachments").join(&clean_target);
+                if att.is_file() {
+                    found = Some(att);
+                }
+            }
+            found
         }
     }?;
 
-    // Strict vault confinement (blocks path traversal).
+    confine_to_vault(root, &candidate)
+}
+
+/// Enforces strict vault confinement (blocks path traversal and hidden dotfiles).
+fn confine_to_vault(root: &Path, candidate: &Path) -> Option<PathBuf> {
     let canon_root = root.canonicalize().ok()?;
     let canon_file = candidate.canonicalize().ok()?;
     if !canon_file.starts_with(&canon_root) {
@@ -178,6 +211,35 @@ fn resolve_confined(root: &Path, kind: &str, target: &str, from: &str) -> Option
         }
     }
     Some(canon_file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_per_note_pasted_screenshots_leading_slash_and_blocks_traversal() {
+        let tmp = std::env::temp_dir().join(format!("holocron-assets-{}", uuid::Uuid::new_v4()));
+        let per_note = tmp.join("Attachments").join("My Note");
+        std::fs::create_dir_all(&per_note).unwrap();
+        let shot = per_note.join("Pasted image 20261218.png");
+        std::fs::write(&shot, b"png").unwrap();
+
+        let attachments = vec!["Attachments/My Note/Pasted image 20261218.png".to_string()];
+
+        // Bare wikilink embed (default per-note screenshot paste!)
+        let resolved = resolve_asset_path(&tmp, "embed", "Pasted image 20261218.png", "My Note.md", &attachments);
+        assert_eq!(resolved, Some(shot.canonicalize().unwrap()));
+
+        // Leading-slash path (used by MediaView & Inspector thumbnails)
+        let leading = resolve_asset_path(&tmp, "embed", "/Attachments/My Note/Pasted image 20261218.png", "", &attachments);
+        assert_eq!(leading, Some(shot.canonicalize().unwrap()));
+
+        // Path traversal is strictly blocked
+        assert!(resolve_asset_path(&tmp, "relative", "../../Windows/win.ini", "My Note.md", &attachments).is_none());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }
 
 fn parse_range(header_val: &str, total: u64) -> Option<(u64, u64)> {

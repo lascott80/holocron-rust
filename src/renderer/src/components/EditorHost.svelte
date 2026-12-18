@@ -19,7 +19,16 @@
     void import("@editor/main.js");
     // Not passive: it has to stop Chromium's own page zoom.
     host.addEventListener("wheel", onWheel, { passive: false });
+    const unlistenDrag = window.holocronHost?.onOsFileDrag?.((state, x, y) => {
+      if (state === "leave" || !visible || mainReading || !host) {
+        dragging = false;
+        return;
+      }
+      const rect = host.getBoundingClientRect();
+      dragging = x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom;
+    });
     const unlistenDrop = window.holocronHost?.onOsFileDrop?.((paths, x, y) => {
+      dragging = false;
       if (!visible || mainReading || !host) return;
       const rect = host.getBoundingClientRect();
       if (x < rect.left || x > rect.right || y < rect.top || y > rect.bottom) return;
@@ -29,6 +38,7 @@
     });
     return () => {
       host.removeEventListener("wheel", onWheel);
+      unlistenDrag?.();
       unlistenDrop?.();
     };
   });
@@ -125,16 +135,41 @@
     }
   }
 
+  function readFileBase64(file: File): Promise<string | null> {
+    return new Promise((resolve) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const res = typeof reader.result === "string" ? reader.result : "";
+        const idx = res.indexOf(",");
+        resolve(idx >= 0 ? res.slice(idx + 1) : null);
+      };
+      reader.onerror = () => resolve(null);
+      reader.readAsDataURL(file);
+    });
+  }
+
   async function onDrop(event: DragEvent) {
     dragging = false;
     if (!hasFiles(event) || mainReading) return;
     // Handle file drops ourselves: CodeMirror would insert file contents.
     event.preventDefault();
     event.stopPropagation();
-    const files = [...(event.dataTransfer?.files ?? [])].map((file) => window.holocronHost.pathForFile(file)).filter(Boolean);
-    if (!files.length) return;
-    const texts = await call<string[]>("importFiles", files, app.doc?.path ?? null);
-    if (texts?.length) editorFor("main")?.insertAtPoint(event.clientX, event.clientY, texts.join("\n") + "\n");
+    const dropped = [...(event.dataTransfer?.files ?? [])];
+    const paths = dropped.map((file) => window.holocronHost.pathForFile(file)).filter(Boolean);
+    const texts: string[] = [];
+    if (paths.length) {
+      const imported = await call<string[]>("importFiles", paths, app.doc?.path ?? null);
+      if (imported?.length) texts.push(...imported);
+    } else {
+      // Browser/app drops without native OS paths (e.g. dragging an image from a web page).
+      for (const file of dropped) {
+        const b64 = await readFileBase64(file);
+        if (!b64) continue;
+        const link = await call<string | null>("saveAttachmentData", file.name, file.type || "application/octet-stream", b64, app.doc?.path ?? null);
+        if (link) texts.push(link);
+      }
+    }
+    if (texts.length) editorFor("main")?.insertAtPoint(event.clientX, event.clientY, texts.join("\n") + "\n");
   }
 </script>
 

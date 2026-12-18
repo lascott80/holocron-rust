@@ -6,7 +6,7 @@
   import { basename, dirname, join, stem } from "@core/paths";
   import { UNUSED_FOLDER } from "@core/attachmentUsage";
   import { app } from "../../lib/app.svelte";
-  import { run } from "../../lib/host";
+  import { host, run } from "../../lib/host";
   import Modal from "./Modal.svelte";
   import Checkbox from "./Checkbox.svelte";
 
@@ -40,7 +40,7 @@
   }
 
   const notes = (paths: string[]) => paths.slice(0, 2).map((path) => `“${stem(path)}”`).join(", ") + (paths.length > 2 ? ` and ${paths.length - 2} more` : "");
-  const thumbnail = (path: string) => `holocron-asset://embed/${encodeURIComponent("/" + path)}`;
+  const thumbnail = (path: string) => host.assetUrl("embed", "/" + path, "");
   const count = (n: number) => (n === 1 ? "1 file" : `${n} files`);
 </script>
 

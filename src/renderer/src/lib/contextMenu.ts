@@ -132,7 +132,7 @@ export function buildContextMenu(
     } else if (target.image) {
       const src = target.image;
       entries.push({ label: "Copy Image", run: () => actions.copyImage() }, { label: "Open Image", run: () => actions.openImage(src) });
-      if (src.startsWith("holocron-asset://")) {
+      if (src.startsWith("holocron-asset://") || src.startsWith("http://holocron-asset.localhost/") || src.startsWith("https://holocron-asset.localhost/")) {
         if (actions.showImageInFolder) entries.push({ label: "Show in File Explorer", run: () => actions.showImageInFolder!(src) });
         if (actions.renameImage) entries.push({ label: "Rename Attachment…", run: () => actions.renameImage!(src) });
         if (actions.copyImagePath) entries.push({ label: "Copy Vault Path", run: () => actions.copyImagePath!(src) });

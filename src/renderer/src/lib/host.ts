@@ -36,8 +36,10 @@ export interface HolocronHost {
   pathForFile: (file: File) => string;
   /** Resolves a vault asset URL for the active webview runtime. */
   assetUrl: (kind: string, target: string, from: string) => string;
-  /** Native OS file drag-and-drop listener (WebView2 strips filesystem paths from DOM DragEvent). */
+  /** Native OS file drag-and-drop listener (WebView2 strips filesystem paths from DOM DragEvent). Coordinates are CSS logical pixels. */
   onOsFileDrop: (callback: (paths: string[], x: number, y: number) => void) => () => void;
+  /** Native OS drag enter/over/leave feedback (CSS logical pixels). */
+  onOsFileDrag?: (callback: (state: "over" | "leave", x: number, y: number) => void) => () => void;
 }
 
 const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -70,7 +72,31 @@ const tauriHost: HolocronHost = {
       .onDragDropEvent((event) => {
         if (disposed) return;
         if (event.payload.type === "drop" && event.payload.paths.length > 0) {
-          callback(event.payload.paths, event.payload.position.x, event.payload.position.y);
+          const dpr = window.devicePixelRatio || 1;
+          callback(event.payload.paths, event.payload.position.x / dpr, event.payload.position.y / dpr);
+        }
+      })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  },
+  onOsFileDrag: (callback) => {
+    if (!isTauri) return () => {};
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    void getCurrentWebview()
+      .onDragDropEvent((event) => {
+        if (disposed) return;
+        const dpr = window.devicePixelRatio || 1;
+        if (event.payload.type === "enter" || event.payload.type === "over") {
+          callback("over", event.payload.position.x / dpr, event.payload.position.y / dpr);
+        } else if (event.payload.type === "leave" || event.payload.type === "drop") {
+          callback("leave", 0, 0);
         }
       })
       .then((fn) => {

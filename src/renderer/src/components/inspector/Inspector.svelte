@@ -6,7 +6,7 @@
   import { dirname } from "@core/paths";
   import { plainText } from "@core/noteParser";
   import { app } from "../../lib/app.svelte";
-  import { call, editorFor, run } from "../../lib/host";
+  import { call, editorFor, host, run } from "../../lib/host";
   import { noteDetails } from "../../lib/noteDetails.svelte";
   import Segmented from "../overlays/Segmented.svelte";
   import LinkCards from "./LinkCards.svelte";
@@ -80,7 +80,7 @@
   const attachments = $derived(shown?.attachments ?? []);
   const formatSize = (bytes: number) =>
     bytes < 1024 ? `${bytes} B` : bytes < 1024 * 1024 ? `${(bytes / 1024).toFixed(bytes < 10 * 1024 ? 1 : 0)} KB` : `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-  const thumbUrl = (vaultPath: string) => `holocron-asset://embed/${encodeURIComponent("/" + vaultPath)}`;
+  const thumbUrl = (vaultPath: string) => host.assetUrl("embed", "/" + vaultPath, "");
 
   const numberFormat = new Intl.NumberFormat();
   const dateFormat = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });

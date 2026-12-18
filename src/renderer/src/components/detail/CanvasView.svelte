@@ -204,7 +204,7 @@
 
   /** The asset-scheme URL for an image file card (ARC-07); resolved like an embed from the canvas's folder. */
   function imageUrl(file: string): string {
-    return `holocron-asset://relative/${encodeURIComponent(file)}?from=${encodeURIComponent(canvas.path)}`;
+    return host.assetUrl("relative", file, canvas.path);
   }
 
   // Note previews for file cards, fetched in one batch per reload with cancellation.

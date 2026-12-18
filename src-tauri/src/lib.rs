@@ -101,12 +101,12 @@ pub fn run() {
         }))
         .manage(shared)
         .register_uri_scheme_protocol("holocron-asset", move |_ctx, request| {
-            let root = shared_for_protocol
+            let vault_info = shared_for_protocol
                 .lock()
                 .vault
                 .as_ref()
-                .map(|v| v.root.clone());
-            assets::handle_asset_request(root, request)
+                .map(|v| (v.root.clone(), v.attachments.clone()));
+            assets::handle_asset_request(vault_info, request)
         })
         .invoke_handler(tauri::generate_handler![
             commands::holocron_command,

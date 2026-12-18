@@ -3633,31 +3633,32 @@ fn import_files_into_vault(
         let target_folder = attachment_folder_for(&settings, active_note.as_deref());
         let root_canon = v.root.canonicalize().unwrap_or_else(|_| v.root.clone());
 
+        let mut newly_copied_media: Vec<(String, PathBuf)> = Vec::new();
         for raw in files {
             let src = PathBuf::from(raw);
             if !src.is_file() {
                 continue;
             }
-            let rel = if let Ok(canon) = src.canonicalize() {
-                if let Ok(stripped) = canon.strip_prefix(&root_canon) {
-                    stripped.to_string_lossy().replace('\\', "/")
-                } else {
-                    let fname = src.file_name().and_then(|n| n.to_str()).unwrap_or("Attachment");
-                    let (base, ext) = attachments::sanitize_attachment_name(fname, "Attachment");
-                    let dest_rel = unique_vault_path(&v.root, &target_folder, &base, &ext);
-                    let dest_abs = v.abs(&dest_rel);
-                    if let Some(parent) = dest_abs.parent() {
-                        let _ = fs::create_dir_all(parent);
-                    }
-                    if fs::copy(&src, &dest_abs).is_ok() {
-                        copied = true;
-                        dest_rel
-                    } else {
-                        continue;
-                    }
-                }
+            let canon = src.canonicalize().unwrap_or_else(|_| src.clone());
+            let rel = if let Ok(stripped) = canon.strip_prefix(&root_canon) {
+                stripped.to_string_lossy().replace('\\', "/")
             } else {
-                continue;
+                let fname = src.file_name().and_then(|n| n.to_str()).unwrap_or("Attachment");
+                let (base, ext) = attachments::sanitize_attachment_name(fname, "Attachment");
+                let dest_rel = unique_vault_path(&v.root, &target_folder, &base, &ext);
+                let dest_abs = v.abs(&dest_rel);
+                if let Some(parent) = dest_abs.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                if fs::copy(&src, &dest_abs).is_ok() {
+                    copied = true;
+                    if media_index::is_indexable_pdf(&dest_rel) || media_index::is_ocr_image(&dest_rel) {
+                        newly_copied_media.push((dest_rel.clone(), dest_abs));
+                    }
+                    dest_rel
+                } else {
+                    continue;
+                }
             };
             let is_unique = !v
                 .attachments
@@ -3669,10 +3670,36 @@ fn import_files_into_vault(
         if copied {
             let scan = scan_vault(&v.root, with_times);
             v.attachments = scan.attachments;
+            v.tree = scan.tree;
             v.tree_revision += 1;
+        }
+        if !newly_copied_media.is_empty() {
+            let shared_bg = shared.clone();
+            let app_bg = app.clone();
+            std::thread::spawn(move || {
+                let mut extracted = Vec::new();
+                for (rel, abs) in newly_copied_media {
+                    if let Some(txt) = media_index::extract_attachment_text(&rel, &abs) {
+                        extracted.push((rel, txt));
+                    }
+                }
+                if !extracted.is_empty() {
+                    let mut rt = shared_bg.lock();
+                    if let Some(v) = rt.vault.as_mut() {
+                        for (rel, txt) in extracted {
+                            v.index.attachment_texts.insert(rel, txt);
+                        }
+                        v.index.rebuild_trigram();
+                        v.index_revision += 1;
+                    }
+                    drop(rt);
+                    push_state(&app_bg, &shared_bg);
+                }
+            });
         }
     }
     if copied {
+        push_tree(app, shared);
         push_state(app, shared);
     }
     links
