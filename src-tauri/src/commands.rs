@@ -940,11 +940,10 @@ pub async fn holocron_command(
                                 for tab in &mut v.tabs {
                                     if tab.path.as_deref() == Some(old_rel) {
                                         tab.path = Some(new_rel.clone());
-                                        if Some(tab.id.as_str()) == v.active_tab_id.as_deref() {
-                                            moved_active = Some((old_rel.to_string(), new_rel.clone()));
-                                        }
                                     }
                                 }
+                                v.record_rename(old_rel, &new_rel);
+                                moved_active = Some((old_rel.to_string(), new_rel.clone()));
                                 let scan = scan_vault(&v.root, with_times);
                                 v.tree = scan.tree;
                                 v.all_notes = scan.notes;
@@ -971,7 +970,7 @@ pub async fn holocron_command(
                     }
                 }
                 if let Some((old_p, new_p)) = moved_active {
-                    emit_editor_call(&app, "setDocumentId", vec![json!(old_p), json!(new_p)]);
+                    emit_rename_document(&app, &shared, &old_p, &new_p);
                 }
                 push_tree(&app, &shared);
                 push_state(&app, &shared);
@@ -985,6 +984,7 @@ pub async fn holocron_command(
                 .unwrap_or_default();
             let dest_folder = args.get(1).and_then(|v| v.as_str()).unwrap_or("").trim_matches('/');
             if !items.is_empty() {
+                let mut renamed_notes: Vec<(String, String)> = Vec::new();
                 {
                     let mut rt = shared.lock();
                     let with_times = matches!(rt.settings.file_sort.as_str(), "modified" | "created");
@@ -1033,7 +1033,9 @@ pub async fn holocron_command(
                                         tab.path = Some(new_rel.clone());
                                     }
                                 }
+                                v.record_rename(old_rel, &new_rel);
                                 if paths::is_note(&new_rel) {
+                                    renamed_notes.push((old_rel.clone(), new_rel.clone()));
                                     link_moves.push((old_rel.clone(), new_rel));
                                 }
                             }
@@ -1054,6 +1056,9 @@ pub async fn holocron_command(
                         }
                         v.index_revision += 1;
                     }
+                }
+                for (old_p, new_p) in renamed_notes {
+                    emit_rename_document(&app, &shared, &old_p, &new_p);
                 }
                 push_tree(&app, &shared);
                 push_state(&app, &shared);
@@ -3046,17 +3051,20 @@ pub fn holocron_editor_message(
             }
         }
         "change" => {
-            let id = message.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            let raw_id = message.get("id").and_then(|v| v.as_str()).unwrap_or("");
             let text = message.get("text").and_then(|v| v.as_str()).unwrap_or("");
             let mut auto_renamed: Option<(String, String)> = None;
-            if !id.is_empty() {
+            if !raw_id.is_empty() {
                 let mut rt = shared.lock();
                 let keep_history = rt.settings.keep_history;
                 let auto_title_on = rt.settings.name_notes_from_first_line;
                 let update_headings_on = rt.settings.update_heading_links;
                 let with_times = matches!(rt.settings.file_sort.as_str(), "modified" | "created");
                 let cdir = rt.cache_dir();
+                let mut persist_active: Option<(String, String)> = None;
                 if let Some(v) = rt.vault.as_mut() {
+                    let effective_id = v.resolve_edit_path(raw_id);
+                    let id = effective_id.as_str();
                     let prev_headings = v.index.notes.get(id).map(|i| i.headings.clone());
                     let abs = v.abs(id);
                     let saved = write_atomic(&abs, text).is_ok();
@@ -3141,6 +3149,10 @@ pub fn holocron_editor_message(
                                         tab.path = Some(new_rel.clone());
                                     }
                                 }
+                                v.record_rename(id, &new_rel);
+                                if v.active_path() == Some(new_rel.as_str()) {
+                                    persist_active = Some((v.root.to_string_lossy().to_string(), new_rel.clone()));
+                                }
                                 let scan = scan_vault(&v.root, with_times);
                                 v.tree = scan.tree;
                                 v.all_notes = scan.notes;
@@ -3153,9 +3165,12 @@ pub fn holocron_editor_message(
                         }
                     }
                 }
+                if let Some((root_key, new_rel)) = persist_active {
+                    rt.store.set(format!("activeNote:{root_key}"), &new_rel);
+                }
             }
             if let Some((old_p, new_p)) = auto_renamed {
-                emit_editor_call(&app, "setDocumentId", vec![json!(old_p), json!(new_p)]);
+                emit_rename_document(&app, &shared, &old_p, &new_p);
                 push_tree(&app, &shared);
             }
             push_state(&app, &shared);
@@ -3281,6 +3296,7 @@ fn create_untitled_note(shared: &SharedApp, folder: &str, initial_text: &str) ->
         n += 1;
     };
     write_atomic(&v.abs(&rel), initial_text).ok()?;
+    v.clear_rename_alias(&rel);
     let scan = scan_vault(&v.root, with_times);
     v.tree = scan.tree;
     v.all_notes = scan.notes;
@@ -3308,6 +3324,7 @@ fn create_named_note(shared: &SharedApp, raw_name: &str) -> Option<String> {
     if !abs.exists() {
         let content = format!("# {}\n\n", paths::stem(&rel));
         write_atomic(&abs, &content).ok()?;
+        v.clear_rename_alias(&rel);
         let scan = scan_vault(&v.root, with_times);
         v.tree = scan.tree;
         v.all_notes = scan.notes;
@@ -3343,6 +3360,7 @@ fn open_daily_for(app: &AppHandle, shared: &SharedApp, date: NaiveDate, new_tab:
             if write_atomic(&abs, &content).is_err() {
                 return;
             }
+            v.clear_rename_alias(&rel);
             let scan = scan_vault(&v.root, with_times);
             v.tree = scan.tree;
             v.all_notes = scan.notes;
@@ -3369,6 +3387,27 @@ fn attachment_folder_for(settings: &crate::settings::Settings, note_path: Option
         }
     }
     root_folder.to_string()
+}
+
+fn emit_rename_document(app: &AppHandle, shared: &SharedApp, old_p: &str, new_p: &str) {
+    let args = vec![json!(old_p), json!(new_p)];
+    emit_editor_call(app, "renameDocument", args.clone());
+    let extra_panes: Vec<String> = shared
+        .lock()
+        .vault
+        .as_ref()
+        .map(|v| {
+            v.layout
+                .leaves()
+                .into_iter()
+                .map(|(pid, _, _, _)| pid)
+                .filter(|pid| pid != holocron_core::layout::MAIN_PANE)
+                .collect()
+        })
+        .unwrap_or_default();
+    for pid in extra_panes {
+        emit_editor_call_pane(app, Some(pid), "renameDocument", args.clone());
+    }
 }
 
 fn unique_vault_path(root: &std::path::Path, folder: &str, base: &str, ext: &str) -> String {

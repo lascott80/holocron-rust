@@ -4,7 +4,7 @@ resolver = "2"
 
 [package]
 name = "holocron-rust"
-version = "0.2.0"
+version = "0.2.1"
 description = "Holocron — plain-files markdown notes app powered by Rust & Tauri"
 authors = ["Lawrence Scott"]
 edition = "2024"

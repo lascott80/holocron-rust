@@ -114,6 +114,9 @@ pub struct Vault {
     pub is_indexing: bool,
     pub editor_ready: bool,
     pub pending_editor_doc: Option<(Option<String>, Option<String>)>,
+    /// Tracks recent `old_rel -> new_rel` renames so in-flight editor `change` IPCs
+    /// sent before the WebView processes `renameDocument` never resurrect the old file.
+    pub recently_renamed: HashMap<String, String>,
     pub history: NoteHistory,
     pub snippets: Vec<SnippetView>,
 }
@@ -186,6 +189,7 @@ impl Vault {
             is_indexing: true,
             editor_ready: false,
             pending_editor_doc: None,
+            recently_renamed: HashMap::new(),
             history,
             snippets,
         }
@@ -197,6 +201,57 @@ impl Vault {
             .and_then(|n| n.to_str())
             .unwrap_or("Vault")
             .to_string()
+    }
+
+    /// Records a file rename/move across in-memory references and the in-flight rename map.
+    pub fn record_rename(&mut self, old_rel: &str, new_rel: &str) {
+        if old_rel == new_rel {
+            return;
+        }
+        // Repoint any earlier alias pointing to `old_rel` so chains resolve in one hop.
+        for target in self.recently_renamed.values_mut() {
+            if target == old_rel {
+                *target = new_rel.to_string();
+            }
+        }
+        self.recently_renamed.remove(new_rel);
+        self.recently_renamed.insert(old_rel.to_string(), new_rel.to_string());
+
+        for item in &mut self.recent_notes {
+            if item == old_rel {
+                *item = new_rel.to_string();
+            }
+        }
+        for item in &mut self.bookmarks {
+            if item == old_rel {
+                *item = new_rel.to_string();
+            }
+        }
+        if self.selection.as_deref() == Some(old_rel) {
+            self.selection = Some(new_rel.to_string());
+        }
+        for (pane_id, pane_path, _, _) in self.layout.leaves() {
+            if pane_path.as_deref() == Some(old_rel) {
+                self.layout.set_pane_path(&pane_id, Some(new_rel.to_string()));
+            }
+        }
+    }
+
+    /// Clears a rename alias when a brand-new file is deliberately created at `rel`.
+    pub fn clear_rename_alias(&mut self, rel: &str) {
+        self.recently_renamed.remove(rel);
+    }
+
+    /// Resolves an incoming editor `change` document id, redirecting stale ids from
+    /// in-flight IPC messages that crossed a rename/auto-title to the renamed path.
+    pub fn resolve_edit_path(&self, id: &str) -> String {
+        if self.documents.contains_key(id) {
+            return id.to_string();
+        }
+        self.recently_renamed
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| id.to_string())
     }
 
     pub fn display_path(&self) -> String {
@@ -1001,14 +1056,14 @@ fn start_watcher(app: &AppHandle, shared: &SharedApp, root: PathBuf) {
                     }
                 }
             }
-            for (path, old_text, new_text) in external_edits {
+            for (path, _old_text, new_text) in external_edits {
                 let is_active = shared_w
                     .lock()
                     .vault
                     .as_ref()
                     .is_some_and(|v| v.active_path() == Some(path.as_str()));
                 if is_active {
-                    emit_editor_call(&app_w, "applyExternalEdits", vec![json!(old_text), json!(new_text)]);
+                    emit_editor_call(&app_w, "applyExternalEdits", vec![json!([]), json!(new_text), json!(path)]);
                 }
             }
             push_tree(&app_w, &shared_w);
@@ -1177,4 +1232,29 @@ fn shorten_home(path: &Path) -> String {
         }
     }
     full
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rename_redirects_inflight_edits_and_clears_on_new_note() {
+        let tmp = std::env::temp_dir().join(format!("holocron-test-{}", Uuid::new_v4()));
+        let store = FileStore::open(tmp.join("holocron.json"));
+        let mut vault = Vault::new(tmp.clone(), &tmp, &store);
+
+        vault.record_rename("Untitled.md", "My Note.md");
+        // In-flight edit referencing the pre-rename id resolves to the renamed file.
+        assert_eq!(vault.resolve_edit_path("Untitled.md"), "My Note.md");
+
+        // Chained rename also resolves in one hop.
+        vault.record_rename("My Note.md", "Folder/My Note.md");
+        assert_eq!(vault.resolve_edit_path("Untitled.md"), "Folder/My Note.md");
+        assert_eq!(vault.resolve_edit_path("My Note.md"), "Folder/My Note.md");
+
+        // Creating a fresh Untitled.md clears the old alias.
+        vault.clear_rename_alias("Untitled.md");
+        assert_eq!(vault.resolve_edit_path("Untitled.md"), "Untitled.md");
+    }
 }
