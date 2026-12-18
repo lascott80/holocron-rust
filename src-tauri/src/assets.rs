@@ -7,6 +7,49 @@ use std::path::{Component, Path, PathBuf};
 
 use tauri::http::{header, Request, Response, StatusCode};
 
+/// Parses `holocron-asset://<kind>/<target>?from=<note>` or `http://holocron-asset.localhost/<kind>/<target>?from=<note>`.
+pub fn parse_asset_url(raw: &str) -> Option<(String, String, String)> {
+    let rest = raw
+        .strip_prefix("holocron-asset://")
+        .or_else(|| raw.strip_prefix("http://holocron-asset.localhost/"))
+        .or_else(|| raw.strip_prefix("https://holocron-asset.localhost/"))?;
+    let (path_part, query_part) = match rest.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (rest, None),
+    };
+    let (kind, encoded_target) = path_part.split_once('/')?;
+    if kind != "embed" && kind != "relative" {
+        return None;
+    }
+    let target = urlencoding::decode(encoded_target.trim_start_matches('/')).ok()?.into_owned();
+    if target.is_empty() {
+        return None;
+    }
+    let from = query_part
+        .and_then(|q| {
+            q.split('&').find_map(|pair| {
+                let (k, v) = pair.split_once('=')?;
+                if k == "from" {
+                    urlencoding::decode(v).ok().map(|s| s.into_owned())
+                } else {
+                    None
+                }
+            })
+        })
+        .unwrap_or_default();
+    Some((kind.to_string(), target, from))
+}
+
+pub fn resolve_asset_path(root: &Path, kind: &str, target: &str, from: &str, attachments: &[String]) -> Option<PathBuf> {
+    if let Some(rel) = holocron_core::attachments::resolve_attachment(target, from, attachments) {
+        let p = root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+        if p.is_file() {
+            return p.canonicalize().ok();
+        }
+    }
+    resolve_confined(root, kind, target, from)
+}
+
 pub fn handle_asset_request(vault_root: Option<PathBuf>, request: Request<Vec<u8>>) -> Response<Vec<u8>> {
     let not_found = || {
         Response::builder()

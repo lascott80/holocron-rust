@@ -37,6 +37,9 @@ chrono = "0.4"
 postcard = { version = "1", features = ["use-std"] }
 sha2 = "0.10"
 arboard = "3"
+base64 = "0.22"
+ureq = "3"
+regex = "1"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.55"

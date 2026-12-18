@@ -4,19 +4,26 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 
+use base64::Engine;
 use chrono::{Duration as ChronoDuration, Local, NaiveDate};
 use serde_json::{json, Value};
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
 
+use holocron_core::attachments;
 use holocron_core::daily_notes;
+use holocron_core::mentions;
 use holocron_core::paths;
+use holocron_core::properties::{self, PropertyEditValue};
 use holocron_core::quick_open::{quick_open_search, QuickOpenInput};
 use holocron_core::tag_tree;
 use holocron_core::vault_scan::scan_vault;
+use holocron_core::vault_search;
 
+use crate::assets;
 use crate::fonts;
+use crate::page_title;
 use crate::snippets;
 use crate::vault::{
     emit_editor_call, file_stat_ms, now_ms, open_note, open_vault_async, push_state, push_tree,
@@ -1397,6 +1404,528 @@ pub async fn holocron_command(
             Ok(Value::Null)
         }
 
+        // ---- Attachments, Images, Replace, Mentions, Properties, Bases, Composer, Page Titles ----
+        "importFiles" => {
+            let files: Vec<String> = args
+                .first()
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+            let note_path = args.get(1).and_then(|v| v.as_str()).map(|s| s.to_string());
+            let links = import_files_into_vault(&app, &shared, &files, note_path.as_deref());
+            Ok(serde_json::to_value(links).unwrap())
+        }
+        "pickAttachments" => {
+            let note_path = args.first().and_then(|v| v.as_str()).map(|s| s.to_string());
+            let picked = app.dialog().file().set_title("Attach Files").blocking_pick_files();
+            let files: Vec<String> = picked
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|f| f.into_path().ok().map(|p| p.to_string_lossy().to_string()))
+                .collect();
+            let links = import_files_into_vault(&app, &shared, &files, note_path.as_deref());
+            Ok(serde_json::to_value(links).unwrap())
+        }
+        "saveAttachmentData" => {
+            let name = args.first().and_then(|v| v.as_str()).unwrap_or("");
+            let mime = args.get(1).and_then(|v| v.as_str()).unwrap_or("image/png");
+            let b64 = args.get(2).and_then(|v| v.as_str()).unwrap_or("");
+            let note_path = args.get(3).and_then(|v| v.as_str());
+            let link = save_pasted_attachment(&app, &shared, name, mime, b64, note_path);
+            Ok(serde_json::to_value(link).unwrap())
+        }
+        "renameAttachment" => {
+            let from_rel = args.first().and_then(|v| v.as_str()).unwrap_or("");
+            let raw_new = args.get(1).and_then(|v| v.as_str()).unwrap_or("");
+            let renamed = rename_vault_attachment(&app, &shared, from_rel, raw_new);
+            Ok(serde_json::to_value(renamed).unwrap())
+        }
+        "openImage" => {
+            if let Some(src) = args.first().and_then(|v| v.as_str()) {
+                if src.starts_with("http://") && !src.starts_with("http://holocron-asset.localhost/")
+                    || src.starts_with("https://") && !src.starts_with("https://holocron-asset.localhost/")
+                {
+                    let _ = app.opener().open_url(src, None::<&str>);
+                } else if let Some((kind, target, from)) = assets::parse_asset_url(src) {
+                    let resolved = {
+                        let rt = shared.lock();
+                        rt.vault.as_ref().and_then(|v| {
+                            assets::resolve_asset_path(&v.root, &kind, &target, &from, &v.attachments)
+                        })
+                    };
+                    if let Some(file) = resolved {
+                        let _ = app.opener().open_path(file.to_string_lossy().to_string(), None::<&str>);
+                    }
+                }
+            }
+            Ok(Value::Null)
+        }
+        "showAssetInFolder" => {
+            if let Some(src) = args.first().and_then(|v| v.as_str()) {
+                if let Some((kind, target, from)) = assets::parse_asset_url(src) {
+                    let resolved = {
+                        let rt = shared.lock();
+                        rt.vault.as_ref().and_then(|v| {
+                            assets::resolve_asset_path(&v.root, &kind, &target, &from, &v.attachments)
+                        })
+                    };
+                    if let Some(file) = resolved {
+                        let _ = app.opener().reveal_item_in_dir(file);
+                    }
+                }
+            }
+            Ok(Value::Null)
+        }
+        "resolveAssetPath" => {
+            let out = args
+                .first()
+                .and_then(|v| v.as_str())
+                .and_then(assets::parse_asset_url)
+                .and_then(|(_kind, target, from)| {
+                    let rt = shared.lock();
+                    rt.vault
+                        .as_ref()
+                        .and_then(|v| attachments::resolve_attachment(&target, &from, &v.attachments))
+                });
+            Ok(serde_json::to_value(out).unwrap())
+        }
+        "openAttachment" => {
+            if let Some(rel) = args.first().and_then(|v| v.as_str()) {
+                let target = shared.lock().vault.as_ref().map(|v| v.abs(rel));
+                if let Some(p) = target {
+                    if p.exists() {
+                        let _ = app.opener().open_path(p.to_string_lossy().to_string(), None::<&str>);
+                    }
+                }
+            }
+            Ok(Value::Null)
+        }
+        "replaceInVault" => {
+            let query = args.first().and_then(|v| v.as_str()).unwrap_or("");
+            let replacement = args.get(1).and_then(|v| v.as_str()).unwrap_or("");
+            let match_case = args.get(2).and_then(|v| v.as_bool()).unwrap_or(false);
+            let use_regex = args.get(3).and_then(|v| v.as_bool()).unwrap_or(false);
+            let only_path = args.get(4).and_then(|v| v.as_str());
+            let mut notes_changed = 0usize;
+            let mut total_matches = 0usize;
+            let mut active_refresh: Option<(String, String)> = None;
+            {
+                let mut rt = shared.lock();
+                let keep_history = rt.settings.keep_history;
+                let mut replace_err: Option<String> = None;
+                if let Some(v) = rt.vault.as_mut() {
+                    let targets: Vec<String> = match only_path {
+                        Some(p) => vec![p.to_string()],
+                        None => v.all_notes.clone(),
+                    };
+                    let active = v.active_path().map(|s| s.to_string());
+                    let all_paths = v.all_notes.clone();
+                    for p in targets {
+                        let text = v
+                            .documents
+                            .get(&p)
+                            .map(|d| d.text.clone())
+                            .or_else(|| v.index.texts.get(&p).cloned())
+                            .or_else(|| fs::read_to_string(v.abs(&p)).ok());
+                        let Some(cur) = text else { continue };
+                        match vault_search::replace_in_text(&cur, query, replacement, match_case, use_regex) {
+                            Ok((updated, count)) if count > 0 => {
+                                if write_atomic(&v.abs(&p), &updated).is_ok() {
+                                    if keep_history {
+                                        v.history.record(&p, &updated);
+                                    }
+                                    if let Some(doc) = v.documents.get_mut(&p) {
+                                        doc.text = updated.clone();
+                                        doc.is_dirty = false;
+                                        doc.last_saved = Some(now_ms());
+                                    }
+                                    if active.as_deref() == Some(p.as_str()) {
+                                        active_refresh = Some((p.clone(), updated.clone()));
+                                    }
+                                    v.index.update_note(&p, updated, &all_paths);
+                                    notes_changed += 1;
+                                    total_matches += count;
+                                }
+                            }
+                            Err(err) => {
+                                replace_err = Some(err);
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if notes_changed > 0 {
+                        v.index_revision += 1;
+                        v.show_toast(
+                            format!("Replaced {total_matches} match{} in {notes_changed} note{}", if total_matches == 1 { "" } else { "es" }, if notes_changed == 1 { "" } else { "s" }),
+                            false,
+                        );
+                    }
+                }
+                if let Some(err) = replace_err {
+                    rt.error_message = Some(err);
+                }
+            }
+            if let Some((p, t)) = active_refresh {
+                emit_editor_call(&app, "setDocument", vec![json!(t), json!(p)]);
+            }
+            push_state(&app, &shared);
+            Ok(json!({ "notes": notes_changed, "matches": total_matches }))
+        }
+        "linkMentions" => {
+            let target_path = args.first().and_then(|v| v.as_str()).unwrap_or("");
+            let sources_filter: Option<Vec<String>> = args
+                .get(1)
+                .and_then(|v| if v.is_null() { None } else { serde_json::from_value(v.clone()).ok() });
+            let mut changed = 0usize;
+            {
+                let mut rt = shared.lock();
+                let keep_history = rt.settings.keep_history;
+                if let Some(v) = rt.vault.as_mut() {
+                    let target_title = paths::stem(target_path).to_string();
+                    let aliases = v
+                        .index
+                        .notes
+                        .get(target_path)
+                        .map(|i| i.aliases.clone())
+                        .unwrap_or_default();
+                    let candidates: Vec<String> = sources_filter.unwrap_or_else(|| {
+                        v.index
+                            .mentions(target_path)
+                            .into_iter()
+                            .map(|m| m.source)
+                            .collect()
+                    });
+                    let mut seen = std::collections::HashSet::new();
+                    let all_paths = v.all_notes.clone();
+                    for src in candidates {
+                        if src == target_path || !seen.insert(src.clone()) {
+                            continue;
+                        }
+                        let text = v
+                            .documents
+                            .get(&src)
+                            .map(|d| d.text.clone())
+                            .or_else(|| v.index.texts.get(&src).cloned())
+                            .or_else(|| fs::read_to_string(v.abs(&src)).ok());
+                        if let Some(cur) = text {
+                            if let Some(updated) = mentions::link_mentions_in_text(&cur, &target_title, &aliases) {
+                                if write_atomic(&v.abs(&src), &updated).is_ok() {
+                                    if keep_history {
+                                        v.history.record(&src, &updated);
+                                    }
+                                    if let Some(doc) = v.documents.get_mut(&src) {
+                                        doc.text = updated.clone();
+                                        doc.is_dirty = false;
+                                    }
+                                    v.index.update_note(&src, updated, &all_paths);
+                                    changed += 1;
+                                }
+                            }
+                        }
+                    }
+                    if changed > 0 {
+                        v.index_revision += 1;
+                        v.show_toast(format!("Linked mentions in {changed} note{}", if changed == 1 { "" } else { "s" }), false);
+                    }
+                }
+            }
+            push_state(&app, &shared);
+            Ok(json!(changed))
+        }
+        "setProperty" => {
+            let path = args.first().and_then(|v| v.as_str()).unwrap_or("");
+            let key = args.get(1).and_then(|v| v.as_str()).unwrap_or("");
+            let val = args.get(2);
+            let edit_val = match val {
+                None | Some(Value::Null) => None,
+                Some(Value::Bool(b)) => Some(PropertyEditValue::Bool(*b)),
+                Some(Value::String(s)) => Some(PropertyEditValue::Text(s.clone())),
+                Some(Value::Array(arr)) => Some(PropertyEditValue::List(
+                    arr.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect(),
+                )),
+                _ => None,
+            };
+            let refreshed = {
+                let mut rt = shared.lock();
+                let keep_history = rt.settings.keep_history;
+                rt.vault.as_mut().and_then(|v| {
+                    let cur = v
+                        .documents
+                        .get(path)
+                        .map(|d| d.text.clone())
+                        .or_else(|| fs::read_to_string(v.abs(path)).ok())?;
+                    let updated = properties::set_property_in_text(&cur, key, edit_val.as_ref());
+                    write_atomic(&v.abs(path), &updated).ok()?;
+                    if keep_history {
+                        v.history.record(path, &updated);
+                    }
+                    if let Some(doc) = v.documents.get_mut(path) {
+                        doc.text = updated.clone();
+                        doc.is_dirty = false;
+                        doc.last_saved = Some(now_ms());
+                    }
+                    let all = v.all_notes.clone();
+                    v.index.update_note(path, updated.clone(), &all);
+                    v.index_revision += 1;
+                    if v.active_path() == Some(path) {
+                        Some((path.to_string(), updated))
+                    } else {
+                        None
+                    }
+                })
+            };
+            if let Some((p, t)) = refreshed {
+                emit_editor_call(&app, "setDocument", vec![json!(t), json!(p)]);
+            }
+            push_state(&app, &shared);
+            Ok(Value::Null)
+        }
+        "baseRows" => {
+            let filters = args.first().and_then(|v| v.as_str()).unwrap_or("");
+            let needs: Vec<String> = args
+                .get(1)
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+            let want_times = needs.iter().any(|n| n == "times");
+            let want_backlinks = needs.iter().any(|n| n == "backlinks");
+            let want_preview = needs.iter().any(|n| n == "preview");
+            let result = {
+                let rt = shared.lock();
+                if let Some(v) = rt.vault.as_ref() {
+                    let matching_paths: Vec<String> = if filters.trim().is_empty() {
+                        v.all_notes.clone()
+                    } else {
+                        let outcome = v.index.search(filters, false, false, 0);
+                        if let Some(err) = outcome.error {
+                            return Ok(json!({ "rows": [], "error": err }));
+                        }
+                        outcome.hits.into_iter().map(|h| h.path).collect()
+                    };
+                    let rows: Vec<Value> = matching_paths
+                        .into_iter()
+                        .map(|p| {
+                            let info = v.index.notes.get(&p);
+                            let mut props_map = serde_json::Map::new();
+                            if let Some(i) = info {
+                                for prop in &i.properties {
+                                    let jv = if prop.values.is_empty() {
+                                        Value::Null
+                                    } else if prop.values.len() == 1 {
+                                        json!(prop.values[0])
+                                    } else {
+                                        json!(prop.values)
+                                    };
+                                    props_map.insert(prop.key.clone(), jv);
+                                }
+                            }
+                            let (created, modified) = if want_times {
+                                file_stat_ms(&v.abs(&p))
+                            } else {
+                                (None, None)
+                            };
+                            let backlinks = if want_backlinks {
+                                v.index.backlinks(&p).len()
+                            } else {
+                                0
+                            };
+                            let preview = if want_preview {
+                                v.index
+                                    .texts
+                                    .get(&p)
+                                    .map(|t| t.lines().take(5).collect::<Vec<_>>().join(" "))
+                                    .unwrap_or_default()
+                            } else {
+                                String::new()
+                            };
+                            json!({
+                                "path": p,
+                                "title": paths::stem(&p),
+                                "folder": paths::dirname(&p),
+                                "tags": info.map(|i| i.tags.clone()).unwrap_or_default(),
+                                "properties": props_map,
+                                "created": created,
+                                "modified": modified,
+                                "backlinks": backlinks,
+                                "preview": preview,
+                            })
+                        })
+                        .collect();
+                    json!({ "rows": rows, "error": Value::Null })
+                } else {
+                    json!({ "rows": [], "error": Value::Null })
+                }
+            };
+            Ok(result)
+        }
+        "createBase" => {
+            let folder = args.first().and_then(|v| v.as_str()).unwrap_or("");
+            let created = {
+                let mut rt = shared.lock();
+                let with_times = matches!(rt.settings.file_sort.as_str(), "modified" | "created");
+                rt.vault.as_mut().and_then(|v| {
+                    let mut n = 0usize;
+                    let rel = loop {
+                        let base_name = if n == 0 {
+                            "Untitled.base".to_string()
+                        } else {
+                            format!("Untitled {n}.base")
+                        };
+                        let cand = if folder.is_empty() {
+                            base_name
+                        } else {
+                            format!("{}/{base_name}", folder.trim_end_matches('/'))
+                        };
+                        if !v.abs(&cand).exists() {
+                            break cand;
+                        }
+                        n += 1;
+                    };
+                    let default_yaml = "views:\n  - type: table\n    name: Table\n";
+                    write_atomic(&v.abs(&rel), default_yaml).ok()?;
+                    let scan = scan_vault(&v.root, with_times);
+                    v.tree = scan.tree;
+                    v.all_notes = scan.notes;
+                    v.bases = scan.bases;
+                    v.tree_revision += 1;
+                    Some(rel)
+                })
+            };
+            if let Some(rel) = created {
+                push_tree(&app, &shared);
+                open_note(&app, &shared, &rel, false);
+            }
+            Ok(Value::Null)
+        }
+        "extractSelection" => {
+            let src_path = args.first().and_then(|v| v.as_str()).unwrap_or("");
+            let selected = args.get(3).and_then(|v| v.as_str()).unwrap_or("");
+            let target_name = args.get(4).and_then(|v| v.as_str()).unwrap_or("Extracted");
+            let embed = args.get(5).and_then(|v| v.as_bool()).unwrap_or(false);
+            if let Some(new_rel) = create_named_note(&shared, target_name) {
+                let refreshed = {
+                    let mut rt = shared.lock();
+                    let keep_history = rt.settings.keep_history;
+                    rt.vault.as_mut().and_then(|v| {
+                        write_atomic(&v.abs(&new_rel), selected).ok()?;
+                        let all = v.all_notes.clone();
+                        v.index.update_note(&new_rel, selected.to_string(), &all);
+                        let src_text = v
+                            .documents
+                            .get(src_path)
+                            .map(|d| d.text.clone())
+                            .or_else(|| fs::read_to_string(v.abs(src_path)).ok())?;
+                        let link = if embed {
+                            format!("![[{}]]", paths::stem(&new_rel))
+                        } else {
+                            format!("[[{}]]", paths::stem(&new_rel))
+                        };
+                        let updated_src = src_text.replacen(selected, &link, 1);
+                        write_atomic(&v.abs(src_path), &updated_src).ok()?;
+                        if keep_history {
+                            v.history.record(src_path, &updated_src);
+                        }
+                        if let Some(doc) = v.documents.get_mut(src_path) {
+                            doc.text = updated_src.clone();
+                            doc.is_dirty = false;
+                        }
+                        v.index.update_note(src_path, updated_src.clone(), &all);
+                        v.index_revision += 1;
+                        Some(updated_src)
+                    })
+                };
+                if let Some(t) = refreshed {
+                    emit_editor_call(&app, "setDocument", vec![json!(t), json!(src_path)]);
+                }
+                push_tree(&app, &shared);
+                push_state(&app, &shared);
+            }
+            Ok(Value::Null)
+        }
+        "mergeNote" => {
+            let source = args.first().and_then(|v| v.as_str()).unwrap_or("");
+            let target = args.get(1).and_then(|v| v.as_str()).unwrap_or("");
+            let with_heading = args.get(2).and_then(|v| v.as_bool()).unwrap_or(true);
+            if !source.is_empty() && !target.is_empty() && source != target {
+                {
+                    let mut rt = shared.lock();
+                    let keep_history = rt.settings.keep_history;
+                    let with_times = matches!(rt.settings.file_sort.as_str(), "modified" | "created");
+                    if let Some(v) = rt.vault.as_mut() {
+                        if let (Ok(src_t), Ok(tgt_t)) = (
+                            fs::read_to_string(v.abs(source)),
+                            fs::read_to_string(v.abs(target)),
+                        ) {
+                            let sep = if with_heading {
+                                format!("\n\n## {}\n\n", paths::stem(source))
+                            } else {
+                                "\n\n".to_string()
+                            };
+                            let combined = format!("{}{sep}{src_t}", tgt_t.trim_end());
+                            if write_atomic(&v.abs(target), &combined).is_ok() {
+                                if keep_history {
+                                    v.history.record(target, &combined);
+                                }
+                                let _ = trash::delete(v.abs(source));
+                                v.documents.remove(source);
+                                v.tabs.retain(|t| t.path.as_deref() != Some(source));
+                                let scan = scan_vault(&v.root, with_times);
+                                v.tree = scan.tree;
+                                v.all_notes = scan.notes;
+                                v.tree_revision += 1;
+                                let all = v.all_notes.clone();
+                                v.index.remove_note(source, &all);
+                                v.index.update_note(target, combined, &all);
+                                v.rewrite_vault_links(source, target, keep_history);
+                                v.index_revision += 1;
+                            }
+                        }
+                    }
+                }
+                push_tree(&app, &shared);
+                open_note(&app, &shared, target, false);
+            }
+            Ok(Value::Null)
+        }
+        "fetchPageTitle" => {
+            let enabled = shared.lock().settings.fetch_link_titles;
+            if !enabled {
+                return Ok(Value::Null);
+            }
+            let url = args.first().and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let title = tauri::async_runtime::spawn_blocking(move || page_title::fetch_page_title(&url))
+                .await
+                .ok()
+                .flatten();
+            Ok(serde_json::to_value(title).unwrap())
+        }
+        "addStarterGuide" => {
+            let opened = {
+                let mut rt = shared.lock();
+                let with_times = matches!(rt.settings.file_sort.as_str(), "modified" | "created");
+                rt.vault.as_mut().and_then(|v| {
+                    let target = v.abs("Start Here.md");
+                    if !target.exists() {
+                        let guide = "# Welcome to Holocron\n\nHolocron stores every note as a plain `.md` file in your folder — no database, no lock-in.\n\n- Press **Ctrl+O** for Quick Open\n- Press **Ctrl+Shift+F** for full-text search\n- Try linking to [[Linked Note]]\n";
+                        let _ = write_atomic(&target, guide);
+                        let linked = v.abs("Linked Note.md");
+                        if !linked.exists() {
+                            let _ = write_atomic(&linked, "# Linked Note\n\nLinked from [[Start Here]].\n");
+                        }
+                        let scan = scan_vault(&v.root, with_times);
+                        v.tree = scan.tree;
+                        v.all_notes = scan.notes;
+                        v.tree_revision += 1;
+                    }
+                    Some("Start Here.md".to_string())
+                })
+            };
+            if let Some(rel) = opened {
+                push_tree(&app, &shared);
+                open_note(&app, &shared, &rel, true);
+            }
+            Ok(Value::Null)
+        }
+
         // ---- Misc no-op / stubbed commands ----
         "focusPane" | "checkForUpdates" | "reload" | "cursor" => {
             if name == "reload" {
@@ -1529,6 +2058,14 @@ pub fn holocron_editor_message(
                     vec![req_id, json!({ "path": path, "title": paths::stem(&path), "text": text })],
                 ),
                 None => emit_editor_call(&app, "resolveEmbed", vec![req_id, Value::Null]),
+            }
+        }
+        "pasteImage" => {
+            let name = message.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let mime = message.get("mime").and_then(|v| v.as_str()).unwrap_or("image/png");
+            let data = message.get("data").and_then(|v| v.as_str()).unwrap_or("");
+            if let Some(link) = save_pasted_attachment(&app, &shared, name, mime, data, None) {
+                emit_editor_call(&app, "insertAtCursor", vec![json!(link)]);
             }
         }
         _ => {}
@@ -1673,4 +2210,200 @@ fn open_daily_for(app: &AppHandle, shared: &SharedApp, date: NaiveDate, new_tab:
         push_tree(app, shared);
     }
     open_note(app, shared, &rel, new_tab);
+}
+
+fn attachment_folder_for(settings: &crate::settings::Settings, note_path: Option<&str>) -> String {
+    let base = settings.attachment_folder.trim().trim_matches('/');
+    let root_folder = if base.is_empty() { "Attachments" } else { base };
+    if settings.attachment_layout == "perNote" {
+        if let Some(note) = note_path {
+            let (clean, _) = attachments::sanitize_attachment_name(paths::stem(note), "Note");
+            return format!("{root_folder}/{clean}");
+        }
+    }
+    root_folder.to_string()
+}
+
+fn unique_vault_path(root: &std::path::Path, folder: &str, base: &str, ext: &str) -> String {
+    let mut n = 0usize;
+    loop {
+        let stem = if n == 0 {
+            base.to_string()
+        } else {
+            format!("{base} {n}")
+        };
+        let fname = if ext.is_empty() { stem } else { format!("{stem}.{ext}") };
+        let rel = if folder.is_empty() { fname } else { format!("{folder}/{fname}") };
+        if !root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR)).exists() {
+            return rel;
+        }
+        n += 1;
+    }
+}
+
+fn import_files_into_vault(
+    app: &AppHandle,
+    shared: &SharedApp,
+    files: &[String],
+    note_path: Option<&str>,
+) -> Vec<String> {
+    if files.is_empty() {
+        return Vec::new();
+    }
+    let mut links = Vec::new();
+    let mut copied = false;
+    {
+        let mut rt = shared.lock();
+        let settings = rt.settings.clone();
+        let with_times = matches!(settings.file_sort.as_str(), "modified" | "created");
+        let Some(v) = rt.vault.as_mut() else { return links };
+        let active_note = note_path.map(|s| s.to_string()).or_else(|| v.active_path().map(|s| s.to_string()));
+        let target_folder = attachment_folder_for(&settings, active_note.as_deref());
+        let root_canon = v.root.canonicalize().unwrap_or_else(|_| v.root.clone());
+
+        for raw in files {
+            let src = PathBuf::from(raw);
+            if !src.is_file() {
+                continue;
+            }
+            let rel = if let Ok(canon) = src.canonicalize() {
+                if let Ok(stripped) = canon.strip_prefix(&root_canon) {
+                    stripped.to_string_lossy().replace('\\', "/")
+                } else {
+                    let fname = src.file_name().and_then(|n| n.to_str()).unwrap_or("Attachment");
+                    let (base, ext) = attachments::sanitize_attachment_name(fname, "Attachment");
+                    let dest_rel = unique_vault_path(&v.root, &target_folder, &base, &ext);
+                    let dest_abs = v.abs(&dest_rel);
+                    if let Some(parent) = dest_abs.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    if fs::copy(&src, &dest_abs).is_ok() {
+                        copied = true;
+                        dest_rel
+                    } else {
+                        continue;
+                    }
+                }
+            } else {
+                continue;
+            };
+            let is_unique = !v
+                .attachments
+                .iter()
+                .any(|a| a != &rel && paths::basename(a).eq_ignore_ascii_case(paths::basename(&rel)));
+            links.push(attachments::attachment_link_syntax(&rel, is_unique));
+        }
+
+        if copied {
+            let scan = scan_vault(&v.root, with_times);
+            v.attachments = scan.attachments;
+            v.tree_revision += 1;
+        }
+    }
+    if copied {
+        push_state(app, shared);
+    }
+    links
+}
+
+fn save_pasted_attachment(
+    app: &AppHandle,
+    shared: &SharedApp,
+    name: &str,
+    mime: &str,
+    b64: &str,
+    note_path: Option<&str>,
+) -> Option<String> {
+    let bytes = base64::engine::general_purpose::STANDARD.decode(b64.trim()).ok()?;
+    let raw_name = if attachments::is_generic_pasted_name(name) {
+        attachments::pasted_image_name(mime)
+    } else {
+        name.to_string()
+    };
+    let (base, ext) = attachments::sanitize_attachment_name(&raw_name, "Pasted image");
+    let final_ext = if ext.is_empty() {
+        attachments::extension_for_mime(mime).to_string()
+    } else {
+        ext
+    };
+
+    let link = {
+        let mut rt = shared.lock();
+        let settings = rt.settings.clone();
+        let with_times = matches!(settings.file_sort.as_str(), "modified" | "created");
+        let v = rt.vault.as_mut()?;
+        let active_note = note_path.map(|s| s.to_string()).or_else(|| v.active_path().map(|s| s.to_string()));
+        let folder = attachment_folder_for(&settings, active_note.as_deref());
+        let rel = unique_vault_path(&v.root, &folder, &base, &final_ext);
+        let abs = v.abs(&rel);
+        if let Some(parent) = abs.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        fs::write(&abs, &bytes).ok()?;
+        let scan = scan_vault(&v.root, with_times);
+        v.attachments = scan.attachments;
+        v.tree_revision += 1;
+        let is_unique = v
+            .attachments
+            .iter()
+            .filter(|a| paths::basename(a).eq_ignore_ascii_case(paths::basename(&rel)))
+            .count()
+            <= 1;
+        attachments::attachment_link_syntax(&rel, is_unique)
+    };
+    push_state(app, shared);
+    Some(link)
+}
+
+fn rename_vault_attachment(
+    app: &AppHandle,
+    shared: &SharedApp,
+    from_rel: &str,
+    raw_new: &str,
+) -> Option<String> {
+    let (base, ext) = attachments::sanitize_attachment_name(raw_new, "");
+    if base.is_empty() {
+        return None;
+    }
+    let old_ext = from_rel.rsplit('.').next().unwrap_or("");
+    let final_ext = if ext.is_empty() { old_ext } else { &ext };
+    let fname = if final_ext.is_empty() {
+        base
+    } else {
+        format!("{base}.{final_ext}")
+    };
+    let dir = paths::dirname(from_rel);
+    let to_rel = if dir.is_empty() {
+        fname
+    } else {
+        format!("{dir}/{fname}")
+    };
+    if to_rel == from_rel {
+        return Some(to_rel);
+    }
+
+    let ok = {
+        let mut rt = shared.lock();
+        let with_times = matches!(rt.settings.file_sort.as_str(), "modified" | "created");
+        let keep_history = rt.settings.keep_history;
+        let v = rt.vault.as_mut()?;
+        let old_abs = v.abs(from_rel);
+        let new_abs = v.abs(&to_rel);
+        if !old_abs.exists() || new_abs.exists() {
+            return None;
+        }
+        fs::rename(&old_abs, &new_abs).ok()?;
+        let scan = scan_vault(&v.root, with_times);
+        v.attachments = scan.attachments;
+        v.tree_revision += 1;
+        v.rewrite_vault_links(from_rel, &to_rel, keep_history);
+        true
+    };
+    if ok {
+        emit_editor_call(app, "refreshImages", vec![]);
+        push_state(app, shared);
+        Some(to_rel)
+    } else {
+        None
+    }
 }

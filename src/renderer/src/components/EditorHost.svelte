@@ -19,7 +19,18 @@
     void import("@editor/main.js");
     // Not passive: it has to stop Chromium's own page zoom.
     host.addEventListener("wheel", onWheel, { passive: false });
-    return () => host.removeEventListener("wheel", onWheel);
+    const unlistenDrop = window.holocronHost?.onOsFileDrop?.((paths, x, y) => {
+      if (!visible || mainReading || !host) return;
+      const rect = host.getBoundingClientRect();
+      if (x < rect.left || x > rect.right || y < rect.top || y > rect.bottom) return;
+      void call<string[]>("importFiles", paths, app.doc?.path ?? null).then((texts) => {
+        if (texts?.length) editorFor("main")?.insertAtPoint(x, y, texts.join("\n") + "\n");
+      });
+    });
+    return () => {
+      host.removeEventListener("wheel", onWheel);
+      unlistenDrop?.();
+    };
   });
 
   // The main editor's own settings; other panes apply theirs in PaneEditor (UI-40).

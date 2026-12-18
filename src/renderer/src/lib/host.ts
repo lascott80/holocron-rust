@@ -4,6 +4,7 @@
 
 import { invoke } from "@tauri-apps/api/core";
 import { listen as tauriListen } from "@tauri-apps/api/event";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { Channels, type AppState, type EditorCall, type EditorMessage, type EditorPane, type TreeNode, type UiRequest } from "@shared/ipc";
 
 function listen<T>(eventName: string, callback: (value: T) => void): () => void {
@@ -35,6 +36,8 @@ export interface HolocronHost {
   pathForFile: (file: File) => string;
   /** Resolves a vault asset URL for the active webview runtime. */
   assetUrl: (kind: string, target: string, from: string) => string;
+  /** Native OS file drag-and-drop listener (WebView2 strips filesystem paths from DOM DragEvent). */
+  onOsFileDrop: (callback: (paths: string[], x: number, y: number) => void) => () => void;
 }
 
 const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -58,6 +61,26 @@ const tauriHost: HolocronHost = {
     // On Windows WebView2, custom URI schemes map to http://<scheme>.localhost/
     const base = isTauri ? "http://holocron-asset.localhost" : "holocron-asset:/";
     return `${base}/${kind}/${encodeURIComponent(target)}?from=${encodeURIComponent(from)}`;
+  },
+  onOsFileDrop: (callback) => {
+    if (!isTauri) return () => {};
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    void getCurrentWebview()
+      .onDragDropEvent((event) => {
+        if (disposed) return;
+        if (event.payload.type === "drop" && event.payload.paths.length > 0) {
+          callback(event.payload.paths, event.payload.position.x, event.payload.position.y);
+        }
+      })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
   },
 };
 

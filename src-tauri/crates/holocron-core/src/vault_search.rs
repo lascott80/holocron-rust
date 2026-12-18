@@ -463,6 +463,52 @@ fn find_multi_ranges(line: &str, terms: &[String], match_case: bool) -> Vec<Sear
     merged
 }
 
+/// Replaces all query matches in `text`, returning `(updated_text, match_count)`.
+pub fn replace_in_text(
+    text: &str,
+    query: &str,
+    replacement: &str,
+    match_case: bool,
+    use_regex: bool,
+) -> Result<(String, usize), String> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Ok((text.to_string(), 0));
+    }
+    let pattern = if use_regex {
+        if match_case {
+            trimmed.to_string()
+        } else {
+            format!("(?i){trimmed}")
+        }
+    } else {
+        let escaped = regex::escape(trimmed);
+        if match_case {
+            escaped
+        } else {
+            format!("(?i){escaped}")
+        }
+    };
+    let re = regex::Regex::new(&pattern).map_err(|_| "That isn’t a valid regular expression.".to_string())?;
+    let mut count = 0usize;
+    let out = if use_regex {
+        re.replace_all(text, |caps: &regex::Captures| {
+            count += 1;
+            let mut dst = String::new();
+            caps.expand(replacement, &mut dst);
+            dst
+        })
+        .into_owned()
+    } else {
+        re.replace_all(text, |_: &regex::Captures| {
+            count += 1;
+            replacement.to_string()
+        })
+        .into_owned()
+    };
+    Ok((out, count))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

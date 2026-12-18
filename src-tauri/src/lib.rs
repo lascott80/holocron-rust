@@ -6,6 +6,7 @@ mod fonts;
 mod history;
 mod index_cache;
 mod ipc;
+mod page_title;
 mod settings;
 mod snippets;
 mod store;

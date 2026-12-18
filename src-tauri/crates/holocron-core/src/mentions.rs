@@ -87,6 +87,81 @@ pub fn find_mentions_in_note(
     out
 }
 
+/// Converts unlinked mentions of `target_title` (and `aliases`) in `source_text` into `[[target_title]]`.
+pub fn link_mentions_in_text(source_text: &str, target_title: &str, aliases: &[String]) -> Option<String> {
+    let mut terms = vec![target_title.to_string()];
+    terms.extend(aliases.iter().cloned());
+    let active_terms: Vec<&str> = terms.iter().map(|s| s.trim()).filter(|s| s.len() >= 2).collect();
+    if active_terms.is_empty() {
+        return None;
+    }
+    let pattern = active_terms
+        .iter()
+        .map(|t| regex::escape(t))
+        .collect::<Vec<_>>()
+        .join("|");
+    let re = regex::Regex::new(&format!(r"(?i)\b(?:{pattern})\b")).ok()?;
+
+    let mut changed = false;
+    let mut out_lines = Vec::new();
+    let mut in_fence: Option<char> = None;
+    let mut in_fm = false;
+
+    for (idx, line) in source_text.split('\n').enumerate() {
+        let trimmed = line.trim();
+        if idx == 0 && trimmed == "---" {
+            in_fm = true;
+            out_lines.push(line.to_string());
+            continue;
+        }
+        if in_fm {
+            if trimmed == "---" || trimmed == "..." {
+                in_fm = false;
+            }
+            out_lines.push(line.to_string());
+            continue;
+        }
+        if let Some(ch) = in_fence {
+            if trimmed.starts_with(ch) && trimmed.chars().take_while(|&c| c == ch).count() >= 3 {
+                in_fence = None;
+            }
+            out_lines.push(line.to_string());
+            continue;
+        }
+        if trimmed.starts_with("```") {
+            in_fence = Some('`');
+            out_lines.push(line.to_string());
+            continue;
+        }
+        if trimmed.starts_with("~~~") {
+            in_fence = Some('~');
+            out_lines.push(line.to_string());
+            continue;
+        }
+
+        let mut new_line = String::with_capacity(line.len());
+        let mut last = 0;
+        for m in re.find_iter(line) {
+            if is_inside_link_or_code(line, m.start(), m.end()) {
+                continue;
+            }
+            changed = true;
+            new_line.push_str(&line[last..m.start()]);
+            let matched = m.as_str();
+            if matched.eq_ignore_ascii_case(target_title) {
+                new_line.push_str(&format!("[[{matched}]]"));
+            } else {
+                new_line.push_str(&format!("[[{target_title}|{matched}]]"));
+            }
+            last = m.end();
+        }
+        new_line.push_str(&line[last..]);
+        out_lines.push(new_line);
+    }
+
+    if changed { Some(out_lines.join("\n")) } else { None }
+}
+
 fn is_inside_link_or_code(line: &str, start: usize, _end: usize) -> bool {
     let before = &line[..start];
     if before.matches('`').count() % 2 == 1 {
