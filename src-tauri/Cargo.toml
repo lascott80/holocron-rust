@@ -1,0 +1,46 @@
+[workspace]
+members = [".", "crates/holocron-core"]
+resolver = "2"
+
+[package]
+name = "holocron-rust"
+version = "0.1.0"
+description = "Holocron — plain-files markdown notes app powered by Rust & Tauri"
+authors = ["Lawrence Scott"]
+edition = "2024"
+
+[lib]
+name = "holocron_rust_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+holocron-core = { path = "crates/holocron-core" }
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+tauri-plugin-single-instance = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+notify = "8"
+notify-debouncer-mini = "0.6"
+parking_lot = "0.12"
+dirs = "6"
+uuid = { version = "1", features = ["v4"] }
+trash = "5"
+urlencoding = "2"
+mime_guess = "2"
+rayon = "1"
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.55"
+window-vibrancy = "0.6"
+
+[profile.release]
+panic = "abort"
+codegen-units = 1
+lto = true
+opt-level = "s"
+strip = true

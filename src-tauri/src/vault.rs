@@ -1,0 +1,741 @@
+//! Core Rust Vault and Application state for Holocron.
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use notify_debouncer_mini::{new_debouncer, DebouncedEventKind, Debouncer};
+use notify::RecommendedWatcher;
+use parking_lot::Mutex;
+use rayon::prelude::*;
+use serde_json::json;
+use tauri::{AppHandle, Emitter};
+use uuid::Uuid;
+
+use holocron_core::paths;
+use holocron_core::vault_index::VaultIndex;
+use holocron_core::vault_scan::{scan_vault, TreeNode};
+
+use crate::ipc::{
+    AppState, DocView, EditorCall, Layout, NoteDetails, PropertySummary, QuickCaptureView,
+    QuickOpenNote, RecentVault, SpellingView, TabView, UpdateView, VaultView, CH_EDITOR_CALL,
+    CH_STATE, CH_TREE,
+};
+use crate::settings::Settings;
+use crate::store::FileStore;
+
+const MAX_RECENT_VAULTS: usize = 8;
+
+#[derive(Debug, Clone)]
+pub struct Tab {
+    pub id: String,
+    pub path: Option<String>,
+    pub pinned: bool,
+    pub back: Vec<String>,
+    pub forward: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct OpenDoc {
+    pub path: String,
+    pub text: String,
+    pub is_dirty: bool,
+    pub last_saved: Option<u64>,
+}
+
+pub struct Vault {
+    pub root: PathBuf,
+    pub tree: Vec<TreeNode>,
+    pub all_notes: Vec<String>,
+    pub attachments: Vec<String>,
+    pub canvases: Vec<String>,
+    pub bases: Vec<String>,
+    pub index: VaultIndex,
+    pub tabs: Vec<Tab>,
+    pub active_tab_id: Option<String>,
+    pub documents: HashMap<String, OpenDoc>,
+    pub recent_notes: Vec<String>,
+    pub bookmarks: Vec<String>,
+    pub selection: Option<String>,
+    pub renaming: Option<String>,
+    pub pending_deletion: Option<Vec<String>>,
+    pub tree_revision: u64,
+    pub index_revision: u64,
+    pub is_indexing: bool,
+    pub editor_ready: bool,
+    pub pending_editor_doc: Option<(Option<String>, Option<String>)>,
+}
+
+impl Vault {
+    pub fn new(root: PathBuf, store: &FileStore) -> Self {
+        let key_prefix = root.to_string_lossy().to_string();
+        let recent_notes = store
+            .get::<Vec<String>>(&format!("recentNotes:{key_prefix}"))
+            .unwrap_or_default();
+        let bookmarks = store
+            .get::<Vec<String>>(&format!("bookmarks:{key_prefix}"))
+            .unwrap_or_default();
+
+        Self {
+            root,
+            tree: Vec::new(),
+            all_notes: Vec::new(),
+            attachments: Vec::new(),
+            canvases: Vec::new(),
+            bases: Vec::new(),
+            index: VaultIndex::default(),
+            tabs: Vec::new(),
+            active_tab_id: None,
+            documents: HashMap::new(),
+            recent_notes,
+            bookmarks,
+            selection: None,
+            renaming: None,
+            pending_deletion: None,
+            tree_revision: 0,
+            index_revision: 0,
+            is_indexing: true,
+            editor_ready: false,
+            pending_editor_doc: None,
+        }
+    }
+
+    pub fn name(&self) -> String {
+        self.root
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("Vault")
+            .to_string()
+    }
+
+    pub fn display_path(&self) -> String {
+        shorten_home(&self.root)
+    }
+
+    pub fn abs(&self, rel: &str) -> PathBuf {
+        if rel.is_empty() {
+            self.root.clone()
+        } else {
+            self.root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR))
+        }
+    }
+
+    pub fn active_tab(&self) -> Option<&Tab> {
+        let id = self.active_tab_id.as_deref()?;
+        self.tabs.iter().find(|t| t.id == id)
+    }
+
+    pub fn active_path(&self) -> Option<&str> {
+        self.active_tab()?.path.as_deref()
+    }
+
+    pub fn view(&self, settings: &Settings) -> VaultView {
+        let tabs: Vec<TabView> = self
+            .tabs
+            .iter()
+            .map(|tab| {
+                let doc = tab.path.as_deref().and_then(|p| self.documents.get(p));
+                TabView {
+                    id: tab.id.clone(),
+                    path: tab.path.clone(),
+                    title: tab
+                        .path
+                        .as_deref()
+                        .map(|p| paths::stem(p).to_string())
+                        .unwrap_or_else(|| "New Tab".to_string()),
+                    is_dirty: doc.is_some_and(|d| d.is_dirty),
+                    has_warning: false,
+                    pinned: tab.pinned,
+                }
+            })
+            .collect();
+
+        let active_tab = self.active_tab();
+        let doc = active_tab
+            .and_then(|t| t.path.as_deref())
+            .and_then(|p| self.documents.get(p))
+            .map(|d| {
+                let abs = self.abs(&d.path);
+                let (created, modified) = file_stat_ms(&abs);
+                DocView {
+                    path: d.path.clone(),
+                    title: paths::stem(&d.path).to_string(),
+                    is_dirty: d.is_dirty,
+                    save_error: None,
+                    has_conflict: false,
+                    is_missing: !abs.exists(),
+                    last_saved: d.last_saved,
+                    last_sync_event: None,
+                    created,
+                    modified,
+                }
+            });
+
+        let templates_prefix = if settings.templates_folder.is_empty() {
+            None
+        } else {
+            Some(format!("{}/", settings.templates_folder.trim_end_matches('/')))
+        };
+        let templates = match templates_prefix {
+            Some(prefix) => self
+                .all_notes
+                .iter()
+                .filter(|p| p.starts_with(&prefix))
+                .cloned()
+                .collect(),
+            None => Vec::new(),
+        };
+
+        VaultView {
+            root: self.root.to_string_lossy().to_string(),
+            name: self.name(),
+            display_path: self.display_path(),
+            note_count: self.all_notes.len(),
+            tree_revision: self.tree_revision,
+            index_revision: self.index_revision,
+            tabs,
+            active_tab_id: self.active_tab_id.clone(),
+            can_go_back: active_tab.is_some_and(|t| !t.back.is_empty()),
+            can_go_forward: active_tab.is_some_and(|t| !t.forward.is_empty()),
+            selection: self.selection.clone(),
+            renaming: self.renaming.clone(),
+            pending_deletion: self.pending_deletion.clone(),
+            pending_deletion_attachments: Vec::new(),
+            attachment_cleanup: None,
+            attachment_organise: None,
+            attachment_confirm: None,
+            recent_notes: self.recent_notes.clone(),
+            bookmarks: self.bookmarks.clone(),
+            layout: Layout::single_pane(),
+            panes: HashMap::new(),
+            stack_tabs: false,
+            workspaces: Vec::new(),
+            last_workspace: None,
+            sync_conflicts: Vec::new(),
+            toast: None,
+            doc,
+            canvas: None,
+            base: None,
+            conflict: None,
+            templates,
+            is_indexing: self.is_indexing,
+            properties: self.property_summary(),
+        }
+    }
+
+    fn property_summary(&self) -> Vec<PropertySummary> {
+        let mut by_key: HashMap<String, (usize, HashMap<String, usize>)> = HashMap::new();
+        for info in self.index.notes.values() {
+            for prop in &info.properties {
+                let entry = by_key.entry(prop.key.clone()).or_insert_with(|| (0, HashMap::new()));
+                entry.0 += 1;
+                for val in &prop.values {
+                    *entry.1.entry(val.clone()).or_insert(0) += 1;
+                }
+            }
+        }
+        let mut out: Vec<PropertySummary> = by_key
+            .into_iter()
+            .map(|(key, (count, vals))| {
+                let mut v: Vec<(String, usize)> = vals.into_iter().collect();
+                v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| paths::natural_cmp(&a.0, &b.0)));
+                v.truncate(50);
+                PropertySummary {
+                    key,
+                    count,
+                    prop_type: "text".into(),
+                    values: v,
+                }
+            })
+            .collect();
+        out.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| paths::natural_cmp(&a.key, &b.key)));
+        out
+    }
+
+    pub fn quick_open_notes(&self) -> Vec<QuickOpenNote> {
+        self.all_notes
+            .iter()
+            .map(|p| {
+                let info = self.index.notes.get(p);
+                QuickOpenNote {
+                    path: p.clone(),
+                    title: paths::stem(p).to_string(),
+                    aliases: info.map(|i| i.aliases.clone()).unwrap_or_default(),
+                    tags: info.map(|i| i.tags.clone()).unwrap_or_default(),
+                }
+            })
+            .collect()
+    }
+
+    pub fn note_details(&self, path: &str) -> NoteDetails {
+        let info = self.index.notes.get(path);
+        NoteDetails {
+            headings: info.map(|i| i.headings.clone()).unwrap_or_default(),
+            backlinks: self.index.backlinks(path),
+            mentions: Vec::new(),
+            outgoing: self.index.outgoing_links(path),
+            attachments: Vec::new(),
+            tags: info.map(|i| i.tags.clone()).unwrap_or_default(),
+            aliases: info.map(|i| i.aliases.clone()).unwrap_or_default(),
+            properties: info.map(|i| i.properties.clone()).unwrap_or_default(),
+        }
+    }
+
+    pub fn completion_data(&self) -> serde_json::Value {
+        let notes: Vec<serde_json::Value> = self
+            .all_notes
+            .iter()
+            .map(|p| {
+                let info = self.index.notes.get(p);
+                let headings: Vec<String> = info
+                    .map(|i| i.headings.iter().map(|h| h.text.clone()).collect())
+                    .unwrap_or_default();
+                let aliases: Vec<String> = info.map(|i| i.aliases.clone()).unwrap_or_default();
+                json!({
+                    "path": p,
+                    "title": paths::stem(p),
+                    "aliases": aliases,
+                    "headings": headings,
+                })
+            })
+            .collect();
+        let tags: Vec<String> = self.index.tag_counts().into_iter().map(|t| t.tag).collect();
+        json!({
+            "notes": notes,
+            "tags": tags,
+            "attachments": self.attachments,
+        })
+    }
+}
+
+pub struct AppRuntime {
+    pub store: FileStore,
+    pub settings: Settings,
+    pub recent_vaults: Vec<String>,
+    pub vault: Option<Vault>,
+    pub error_message: Option<String>,
+    pub watcher: Option<Debouncer<RecommendedWatcher>>,
+    pub launched_at: Instant,
+}
+
+pub type SharedApp = Arc<Mutex<AppRuntime>>;
+
+impl AppRuntime {
+    pub fn new(launched_at: Instant) -> Self {
+        let data_dir = dirs::config_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("Holocron");
+        let store = FileStore::open(data_dir.join("holocron.json"));
+        let settings = store.get::<Settings>("settings").unwrap_or_default();
+        let recent_vaults: Vec<String> = store
+            .get::<Vec<String>>("recentVaultPaths")
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|p| Path::new(p).is_dir())
+            .collect();
+
+        Self {
+            store,
+            settings,
+            recent_vaults,
+            vault: None,
+            error_message: None,
+            watcher: None,
+            launched_at,
+        }
+    }
+
+    pub fn is_dark(&self) -> bool {
+        match self.settings.appearance.as_str() {
+            "light" => false,
+            _ => true,
+        }
+    }
+
+    pub fn state_snapshot(&self) -> AppState {
+        AppState {
+            vault: self.vault.as_ref().map(|v| v.view(&self.settings)),
+            recent_vaults: self
+                .recent_vaults
+                .iter()
+                .map(|p| {
+                    let pb = PathBuf::from(p);
+                    RecentVault {
+                        path: p.clone(),
+                        name: pb
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or(p)
+                            .to_string(),
+                        display_path: shorten_home(&pb),
+                    }
+                })
+                .collect(),
+            settings: self.settings.clone(),
+            error_message: self.error_message.clone(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            is_dark: self.is_dark(),
+            update: UpdateView {
+                status: "idle".into(),
+                current_version: env!("CARGO_PKG_VERSION").to_string(),
+                show_prompt: false,
+                message: None,
+            },
+            quick_capture: QuickCaptureView {
+                registered: false,
+                error: None,
+            },
+            spelling: SpellingView {
+                available: Vec::new(),
+                active: Vec::new(),
+            },
+            snippets: Vec::new(),
+        }
+    }
+
+    pub fn remember_vault(&mut self, root: &str) {
+        let lower = root.to_ascii_lowercase();
+        self.recent_vaults.retain(|r| r.to_ascii_lowercase() != lower);
+        self.recent_vaults.insert(0, root.to_string());
+        self.recent_vaults.truncate(MAX_RECENT_VAULTS);
+        self.store.set("recentVaultPaths", &self.recent_vaults);
+    }
+
+    pub fn save_all(&mut self) {
+        let Some(vault) = self.vault.as_mut() else { return };
+        for doc in vault.documents.values_mut() {
+            if doc.is_dirty {
+                let abs = vault.root.join(doc.path.replace('/', std::path::MAIN_SEPARATOR_STR));
+                if write_atomic(&abs, &doc.text).is_ok() {
+                    doc.is_dirty = false;
+                    doc.last_saved = Some(now_ms());
+                }
+            }
+        }
+    }
+}
+
+pub fn push_state(app: &AppHandle, shared: &SharedApp) {
+    let snapshot = shared.lock().state_snapshot();
+    let _ = app.emit(CH_STATE, snapshot);
+}
+
+pub fn push_tree(app: &AppHandle, shared: &SharedApp) {
+    let tree = shared
+        .lock()
+        .vault
+        .as_ref()
+        .map(|v| v.tree.clone())
+        .unwrap_or_default();
+    let _ = app.emit(CH_TREE, tree);
+}
+
+pub fn emit_editor_call(app: &AppHandle, method: &str, args: Vec<serde_json::Value>) {
+    let _ = app.emit(
+        CH_EDITOR_CALL,
+        EditorCall {
+            method: method.to_string(),
+            args,
+            pane: None,
+        },
+    );
+}
+
+/// Opens a vault without blocking the UI thread: scans & indexes in parallel on a background thread.
+pub fn open_vault_async(app: AppHandle, shared: SharedApp, root_str: String) {
+    let root = PathBuf::from(&root_str);
+    if !root.is_dir() {
+        shared.lock().error_message = Some(format!("The folder “{root_str}” no longer exists."));
+        push_state(&app, &shared);
+        return;
+    }
+
+    let with_times;
+    let saved_note: Option<String>;
+    {
+        let mut rt = shared.lock();
+        rt.save_all();
+        rt.watcher = None;
+        rt.error_message = None;
+        rt.remember_vault(&root_str);
+        with_times = matches!(rt.settings.file_sort.as_str(), "modified" | "created");
+        saved_note = rt
+            .store
+            .get::<String>(&format!("activeNote:{root_str}"));
+        rt.vault = Some(Vault::new(root.clone(), &rt.store));
+    }
+
+    push_state(&app, &shared);
+
+    // Start native Windows folder watcher (ReadDirectoryChangesW).
+    start_watcher(&app, &shared, root.clone());
+
+    let app_bg = app.clone();
+    let shared_bg = shared.clone();
+    std::thread::spawn(move || {
+        let t0 = Instant::now();
+        let scan = scan_vault(&root, with_times);
+        let scan_ms = t0.elapsed().as_millis();
+
+        let note_paths = scan.notes.clone();
+        let note_to_open = saved_note
+            .filter(|p| note_paths.iter().any(|n| n == p))
+            .or_else(|| note_paths.first().cloned());
+
+        {
+            let mut rt = shared_bg.lock();
+            if let Some(vault) = rt.vault.as_mut() {
+                if vault.root != root {
+                    return;
+                }
+                vault.tree = scan.tree;
+                vault.all_notes = scan.notes;
+                vault.attachments = scan.attachments;
+                vault.canvases = scan.canvases;
+                vault.bases = scan.bases;
+                vault.tree_revision += 1;
+            }
+        }
+
+        push_tree(&app_bg, &shared_bg);
+        push_state(&app_bg, &shared_bg);
+
+        if let Some(note_path) = note_to_open {
+            open_note(&app_bg, &shared_bg, &note_path, false);
+        }
+
+        // Parallel disk read + markdown parsing across all CPU cores!
+        let t1 = Instant::now();
+        let entries: Vec<(String, String)> = note_paths
+            .par_iter()
+            .filter_map(|rel| {
+                let full = root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+                fs::read_to_string(&full).ok().map(|text| (rel.clone(), text))
+            })
+            .collect();
+
+        let completion_payload = {
+            let mut rt = shared_bg.lock();
+            let launched_at = rt.launched_at;
+            if let Some(vault) = rt.vault.as_mut() {
+                if vault.root != root {
+                    return;
+                }
+                let all_paths = vault.all_notes.clone();
+                vault.index.rebuild_from_texts(&all_paths, entries);
+                vault.index_revision += 1;
+                vault.is_indexing = false;
+                let total_ms = launched_at.elapsed().as_millis();
+                eprintln!(
+                    "[holocron-rust] vault scanned in {scan_ms}ms, indexed {} notes in {}ms (total since launch: {total_ms}ms)",
+                    vault.all_notes.len(),
+                    t1.elapsed().as_millis()
+                );
+                Some(vault.completion_data())
+            } else {
+                None
+            }
+        };
+
+        if let Some(data) = completion_payload {
+            emit_editor_call(&app_bg, "setVaultData", vec![data]);
+        }
+        push_state(&app_bg, &shared_bg);
+    });
+}
+
+fn start_watcher(app: &AppHandle, shared: &SharedApp, root: PathBuf) {
+    let app_w = app.clone();
+    let shared_w = shared.clone();
+    let root_w = root.clone();
+
+    let debouncer = new_debouncer(Duration::from_millis(250), move |res: Result<Vec<notify_debouncer_mini::DebouncedEvent>, _>| {
+        let Ok(events) = res else { return };
+        let relevant = events.iter().any(|ev| {
+            ev.kind == DebouncedEventKind::Any
+                && !ev
+                    .path
+                    .strip_prefix(&root_w)
+                    .map(|p| p.to_string_lossy().starts_with('.'))
+                    .unwrap_or(true)
+        });
+        if !relevant {
+            return;
+        }
+        let with_times = {
+            let rt = shared_w.lock();
+            matches!(rt.settings.file_sort.as_str(), "modified" | "created")
+        };
+        let scan = scan_vault(&root_w, with_times);
+        {
+            let mut rt = shared_w.lock();
+            if let Some(vault) = rt.vault.as_mut() {
+                if vault.root != root_w {
+                    return;
+                }
+                vault.tree = scan.tree;
+                vault.all_notes = scan.notes;
+                vault.attachments = scan.attachments;
+                vault.canvases = scan.canvases;
+                vault.bases = scan.bases;
+                vault.tree_revision += 1;
+            }
+        }
+        push_tree(&app_w, &shared_w);
+        push_state(&app_w, &shared_w);
+    });
+
+    if let Ok(mut deb) = debouncer {
+        let _ = deb.watcher().watch(&root, notify::RecursiveMode::Recursive);
+        shared.lock().watcher = Some(deb);
+    }
+}
+
+pub fn open_note(app: &AppHandle, shared: &SharedApp, rel_path: &str, new_tab: bool) {
+    let to_show = {
+        let mut rt = shared.lock();
+        let Some(vault) = rt.vault.as_mut() else { return };
+
+        let abs = vault.abs(rel_path);
+        let text = if let Some(doc) = vault.documents.get(rel_path) {
+            doc.text.clone()
+        } else {
+            let Ok(disk) = fs::read_to_string(&abs) else { return };
+            vault.documents.insert(
+                rel_path.to_string(),
+                OpenDoc {
+                    path: rel_path.to_string(),
+                    text: disk.clone(),
+                    is_dirty: false,
+                    last_saved: file_stat_ms(&abs).1,
+                },
+            );
+            disk
+        };
+
+        // Reuse existing tab or active tab.
+        if !new_tab {
+            if let Some(existing) = vault.tabs.iter().find(|t| t.path.as_deref() == Some(rel_path)) {
+                vault.active_tab_id = Some(existing.id.clone());
+            } else if let Some(active_id) = vault.active_tab_id.clone() {
+                if let Some(tab) = vault.tabs.iter_mut().find(|t| t.id == active_id && !t.pinned) {
+                    if let Some(prev) = tab.path.take() {
+                        if prev != rel_path {
+                            tab.back.push(prev);
+                            tab.forward.clear();
+                        }
+                    }
+                    tab.path = Some(rel_path.to_string());
+                } else {
+                    let id = Uuid::new_v4().to_string();
+                    vault.tabs.push(Tab {
+                        id: id.clone(),
+                        path: Some(rel_path.to_string()),
+                        pinned: false,
+                        back: Vec::new(),
+                        forward: Vec::new(),
+                    });
+                    vault.active_tab_id = Some(id);
+                }
+            } else {
+                let id = Uuid::new_v4().to_string();
+                vault.tabs.push(Tab {
+                    id: id.clone(),
+                    path: Some(rel_path.to_string()),
+                    pinned: false,
+                    back: Vec::new(),
+                    forward: Vec::new(),
+                });
+                vault.active_tab_id = Some(id);
+            }
+        } else {
+            let id = Uuid::new_v4().to_string();
+            vault.tabs.push(Tab {
+                id: id.clone(),
+                path: Some(rel_path.to_string()),
+                pinned: false,
+                back: Vec::new(),
+                forward: Vec::new(),
+            });
+            vault.active_tab_id = Some(id);
+        }
+
+        vault.selection = Some(rel_path.to_string());
+        vault.recent_notes.retain(|p| p != rel_path);
+        vault.recent_notes.insert(0, rel_path.to_string());
+        vault.recent_notes.truncate(50);
+
+        let root_str = vault.root.to_string_lossy().to_string();
+        let recents = vault.recent_notes.clone();
+        let ready = vault.editor_ready;
+        if !ready {
+            vault.pending_editor_doc = Some((Some(rel_path.to_string()), Some(text.clone())));
+        }
+
+        rt.store.set(format!("activeNote:{root_str}"), &rel_path.to_string());
+        rt.store.set(format!("recentNotes:{root_str}"), &recents);
+
+        if ready {
+            Some((rel_path.to_string(), text))
+        } else {
+            None
+        }
+    };
+
+    if let Some((path, text)) = to_show {
+        emit_editor_call(app, "setDocument", vec![json!(text), json!(path)]);
+    }
+    push_state(app, shared);
+}
+
+pub fn write_atomic(path: &Path, content: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("note");
+    let tmp = path.with_file_name(format!(".{file_name}.{}.tmp", Uuid::new_v4()));
+    fs::write(&tmp, content)?;
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn file_stat_ms(path: &Path) -> (Option<u64>, Option<u64>) {
+    let Ok(meta) = fs::metadata(path) else {
+        return (None, None);
+    };
+    let modified = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64);
+    let created = meta
+        .created()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .or(modified);
+    (created, modified)
+}
+
+fn shorten_home(path: &Path) -> String {
+    let full = path.to_string_lossy().to_string();
+    if let Some(home) = dirs::home_dir() {
+        let home_str = home.to_string_lossy().to_string();
+        if full.to_ascii_lowercase().starts_with(&home_str.to_ascii_lowercase()) {
+            return format!("~{}", &full[home_str.len()..]);
+        }
+    }
+    full
+}
