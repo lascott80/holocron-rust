@@ -40,7 +40,8 @@ postcard = { version = "1", features = ["use-std"] }
 sha2 = "0.10"
 arboard = "3"
 base64 = "0.22"
-ureq = "3"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+ureq = { version = "3", default-features = false, features = ["native-tls", "gzip"] }
 regex = "1"
 
 [target.'cfg(windows)'.dependencies]

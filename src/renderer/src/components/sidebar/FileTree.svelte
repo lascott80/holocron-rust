@@ -584,11 +584,23 @@
     clearTimeout(expandTimer);
     hoverFolder = null;
   }
+
+  let treeContainer = $state<HTMLDivElement>();
+  $effect(() => {
+    return window.holocronHost?.onOsFileDrop?.((paths, x, y) => {
+      if (!treeContainer || !paths.length) return;
+      const rect = treeContainer.getBoundingClientRect();
+      if (x < rect.left || x > rect.right || y < rect.top || y > rect.bottom) return;
+      const target = document.elementFromPoint(x, y);
+      const folder = folderFor(target) ?? "";
+      run("move", paths, folder);
+    });
+  });
 </script>
 
 <svelte:window ondragend={() => ((dragged = null), endDrag())} />
 
-<div class="file-tree" role="presentation" ondragover={onDragOver} ondragleave={onDragLeave} ondrop={onDrop}>
+<div class="file-tree" role="presentation" bind:this={treeContainer} ondragover={onDragOver} ondragleave={onDragLeave} ondrop={onDrop}>
   <div
     class="header"
     class:drop={dropFolder === ""}

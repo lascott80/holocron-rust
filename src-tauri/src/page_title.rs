@@ -10,7 +10,11 @@ pub fn fetch_page_title(url: &str) -> Option<String> {
         return None;
     }
 
+    let tls = ureq::tls::TlsConfig::builder()
+        .provider(ureq::tls::TlsProvider::NativeTls)
+        .build();
     let agent = ureq::Agent::config_builder()
+        .tls_config(tls)
         .timeout_global(Some(Duration::from_secs(6)))
         .build()
         .new_agent();

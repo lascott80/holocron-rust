@@ -180,8 +180,17 @@ pub async fn holocron_command(
         }
         "spellSuggestions" => {
             let word = args.first().and_then(|v| v.as_str()).unwrap_or("");
-            let langs = shared.lock().spelling.active.clone();
-            Ok(serde_json::to_value(spellcheck::suggestions_for_word(word, &langs)).unwrap())
+            let (enabled, langs) = {
+                let rt = shared.lock();
+                (rt.settings.spell_check, rt.spelling.active.clone())
+            };
+            if !enabled {
+                return Ok(json!({ "misspelled": false, "suggestions": [] }));
+            }
+            match spellcheck::check_and_suggest(word, &langs) {
+                Some(suggestions) => Ok(json!({ "misspelled": true, "suggestions": suggestions })),
+                None => Ok(json!({ "misspelled": false, "suggestions": [] })),
+            }
         }
         "replaceMisspelling" => {
             if let Some(word) = args.first().and_then(|v| v.as_str()) {
@@ -209,22 +218,32 @@ pub async fn holocron_command(
             Ok(Value::Null)
         }
         "copyImageAt" => {
-            // If passed an asset URL string, decode and copy bitmap to Windows clipboard via arboard.
             if let Some(src) = args.first().and_then(|v| v.as_str()) {
-                if let Some((kind, target, from)) = assets::parse_asset_url(src) {
+                let raw_bytes: Option<Vec<u8>> = if let Some((kind, target, from)) = assets::parse_asset_url(src) {
                     let resolved = {
                         let rt = shared.lock();
                         rt.vault.as_ref().and_then(|v| {
                             assets::resolve_asset_path(&v.root, &kind, &target, &from, &v.attachments)
                         })
                     };
-                    if let Some(path) = resolved {
-                        if let Ok(bytes) = fs::read(&path) {
-                            if let Ok(mut cb) = arboard::Clipboard::new() {
-                                // Best-effort fallback: place file path text if not raw RGBA
-                                let _ = cb.set_text(path.to_string_lossy().to_string());
-                                let _ = bytes;
-                            }
+                    resolved.and_then(|p| fs::read(p).ok())
+                } else if let Some(b64) = src.split_once(";base64,").map(|(_, d)| d) {
+                    base64::engine::general_purpose::STANDARD.decode(b64).ok()
+                } else {
+                    None
+                };
+
+                if let Some(bytes) = raw_bytes {
+                    if let Ok(decoded) = image::load_from_memory(&bytes) {
+                        let rgba = decoded.to_rgba8();
+                        let (w, h) = rgba.dimensions();
+                        if let Ok(mut cb) = arboard::Clipboard::new() {
+                            let img_data = arboard::ImageData {
+                                width: w as usize,
+                                height: h as usize,
+                                bytes: std::borrow::Cow::Owned(rgba.into_raw()),
+                            };
+                            let _ = cb.set_image(img_data);
                         }
                     }
                 }
@@ -961,6 +980,19 @@ pub async fn holocron_command(
                     if let Some(v) = rt.vault.as_mut() {
                         let mut link_moves = Vec::new();
                         for old_rel in &items {
+                            let external = PathBuf::from(old_rel);
+                            if external.is_absolute() && external.is_file() {
+                                // External file dropped from Windows Explorer into a sidebar folder: copy it in.
+                                let fname = external.file_name().and_then(|n| n.to_str()).unwrap_or("File");
+                                let (base, ext) = attachments::sanitize_attachment_name(fname, "File");
+                                let dest_rel = unique_vault_path(&v.root, dest_folder, &base, &ext);
+                                let dest_abs = v.abs(&dest_rel);
+                                if let Some(parent) = dest_abs.parent() {
+                                    let _ = fs::create_dir_all(parent);
+                                }
+                                let _ = fs::copy(&external, &dest_abs);
+                                continue;
+                            }
                             let base = paths::basename(old_rel);
                             let new_rel = if dest_folder.is_empty() {
                                 base.to_string()

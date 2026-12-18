@@ -83,7 +83,11 @@ pub fn check_for_updates(app: AppHandle, shared: SharedApp, manual: bool) {
 
     std::thread::spawn(move || {
         let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
+        let tls = ureq::tls::TlsConfig::builder()
+            .provider(ureq::tls::TlsProvider::NativeTls)
+            .build();
         let agent = ureq::Agent::config_builder()
+            .tls_config(tls)
             .timeout_global(Some(Duration::from_secs(10)))
             .build()
             .new_agent();
@@ -182,7 +186,11 @@ pub fn download_update(app: AppHandle, shared: SharedApp) {
         let _ = fs::create_dir_all(&dest_dir);
         let dest = dest_dir.join(format!("Holocron-{version}-setup.exe"));
 
+        let tls = ureq::tls::TlsConfig::builder()
+            .provider(ureq::tls::TlsProvider::NativeTls)
+            .build();
         let agent = ureq::Agent::config_builder()
+            .tls_config(tls)
             .timeout_global(Some(Duration::from_secs(180)))
             .build()
             .new_agent();

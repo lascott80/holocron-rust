@@ -160,6 +160,15 @@ class AppStore {
     // Capture phase, so it's seen even when a component stops propagation; whether
     // that component prevented the default is read later, from the event itself.
     window.addEventListener("contextmenu", (event) => (this.lastContextMenu = { event, time: performance.now() }), true);
+    // In Tauri/WebView2 there is no Electron `webContents.on("context-menu")`, so
+    // handle unhandled right-clicks right here and query Rust for spelling suggestions.
+    if ("__TAURI_INTERNALS__" in window) {
+      window.addEventListener("contextmenu", (event) => {
+        if (event.defaultPrevented) return;
+        event.preventDefault();
+        void this.openWebViewContextMenu(event);
+      });
+    }
     // Main → editor calls (setDocument, applyExternalEdits, …), REQUIREMENTS §2.1.
     host.onEditorCall(({ method, args, pane }) => {
       const api = editorFor(pane);
@@ -280,6 +289,7 @@ class AppStore {
     };
     const diagram = element?.closest(".cm-mermaid") as (HTMLElement & { expand?: (() => void) | null }) | null;
     const edit = (action: EditAction) => run("editAction", action);
+    const clickedImg = element?.closest("img") as HTMLImageElement | null;
     const actions: ContextActions = {
       replaceMisspelling: (word) => run("replaceMisspelling", word),
       addToDictionary: (word) => {
@@ -298,7 +308,7 @@ class AppStore {
       searchTag: (tag) => this.showQuickOpen(`#${tag}`),
       expandDiagram: () => diagram?.expand?.(),
       copyDiagram: () => void copyDiagram(diagram),
-      copyImage: () => run("copyImageAt", params.x, params.y),
+      copyImage: () => run("copyImageAt", clickedImg?.src ?? params.x, params.y),
       openImage: (src) => run("openImage", src),
       showImageInFolder: (src) => run("showAssetInFolder", src),
       renameImage: (src) => {
@@ -331,6 +341,56 @@ class AppStore {
     const entries = buildContextMenu(params, target, actions, format, extract);
     if (!entries.length) return;
     menu.open(entries, last?.clientX ?? params.x, last?.clientY ?? params.y, { onClose: restoreFocus });
+  }
+
+  /** Builds ContextMenuParams from the DOM for Tauri/WebView2 right-clicks. */
+  private async openWebViewContextMenu(event: MouseEvent) {
+    const el = event.target instanceof Element ? event.target : null;
+    const editableEl = el?.closest("input, textarea, [contenteditable='true'], .cm-content");
+    const isEditable = Boolean(editableEl && !(editableEl instanceof HTMLInputElement && editableEl.readOnly) && !(editableEl instanceof HTMLTextAreaElement && editableEl.readOnly));
+    const sel = window.getSelection();
+    const selectionText = (sel?.toString() ?? "").trim();
+    const img = el?.closest("img") as HTMLImageElement | null;
+    const anchor = el?.closest("a[href]") as HTMLAnchorElement | null;
+
+    let misspelledWord = "";
+    let suggestions: string[] = [];
+    if (isEditable && this.settings.spellCheck) {
+      const candidate = selectionText || wordAtPoint(event.clientX, event.clientY);
+      if (candidate && /^[a-zA-Z'\u2019-]{2,40}$/.test(candidate)) {
+        try {
+          const res = await call<{ misspelled: boolean; suggestions: string[] }>("spellSuggestions", candidate);
+          if (res?.misspelled) {
+            misspelledWord = candidate;
+            suggestions = res.suggestions ?? [];
+          }
+        } catch {
+          // Ignore spellcheck lookup failures.
+        }
+      }
+    }
+
+    const params: ContextMenuParams = {
+      x: event.clientX,
+      y: event.clientY,
+      misspelledWord,
+      suggestions,
+      isEditable,
+      selectionText,
+      editFlags: {
+        canCut: isEditable && selectionText.length > 0,
+        canCopy: selectionText.length > 0,
+        canPaste: isEditable,
+        canSelectAll: true,
+        canUndo: isEditable,
+        canRedo: isEditable,
+      },
+      linkURL: anchor?.href ?? "",
+      mediaType: img ? "image" : "none",
+    };
+    // Preserve lastContextMenu for showContextMenu's target inspection, clearing defaultPrevented check.
+    this.lastContextMenu = { event: { target: event.target, clientX: event.clientX, clientY: event.clientY, defaultPrevented: false } as unknown as MouseEvent, time: performance.now() };
+    this.showContextMenu(params);
   }
 
   showQuickOpen(query = "") {
@@ -478,4 +538,17 @@ function sameJson(a: unknown, b: unknown): boolean {
 
 function sameSnippets(a: AppState["snippets"], b: AppState["snippets"]): boolean {
   return a.length === b.length && a.every((item, i) => item.name === b[i]!.name && item.enabled === b[i]!.enabled && item.css === b[i]!.css);
+}
+
+function wordAtPoint(x: number, y: number): string {
+  const doc = document as Document & { caretRangeFromPoint?: (x: number, y: number) => Range | null };
+  const range = doc.caretRangeFromPoint?.(x, y);
+  if (!range || range.startContainer.nodeType !== Node.TEXT_NODE) return "";
+  const text = range.startContainer.textContent ?? "";
+  let start = range.startOffset;
+  let end = start;
+  const isWordChar = (ch: string) => /[a-zA-Z'\u2019-]/.test(ch);
+  while (start > 0 && isWordChar(text[start - 1]!)) start--;
+  while (end < text.length && isWordChar(text[end]!)) end++;
+  return text.slice(start, end);
 }
