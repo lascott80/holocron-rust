@@ -289,143 +289,115 @@ impl VaultIndex {
         GraphData { nodes, edges }
     }
 
-    /// Parallel full-text search across every indexed note using rayon.
-    pub fn search(&self, query: &str, match_case: bool, use_regex: bool) -> SearchOutcome {
-        let trimmed = query.trim();
-        if trimmed.is_empty() {
-            return SearchOutcome {
-                hits: Vec::new(),
-                total_matches: 0,
-                truncated: false,
-                error: None,
-            };
-        }
-
-        let compiled_regex = if use_regex {
-            let pattern = if match_case {
-                trimmed.to_string()
-            } else {
-                format!("(?i){trimmed}")
-            };
-            match regex::Regex::new(&pattern) {
-                Ok(re) => Some(re),
-                Err(_) => {
-                    return SearchOutcome {
-                        hits: Vec::new(),
-                        total_matches: 0,
-                        truncated: false,
-                        error: Some("That isn’t a valid regular expression.".to_string()),
-                    };
-                }
-            }
-        } else {
-            None
-        };
-
-        let needle = if match_case {
-            trimmed.to_string()
-        } else {
-            trimmed.to_lowercase()
-        };
-
-        let mut hits: Vec<SearchHit> = self
-            .texts
-            .par_iter()
-            .filter_map(|(path, text)| {
-                let title = paths::stem(path).to_string();
-                let title_matches = if let Some(re) = &compiled_regex {
-                    re.is_match(&title)
-                } else if match_case {
-                    title.contains(&needle)
-                } else {
-                    title.to_lowercase().contains(&needle)
-                };
-
-                let mut line_matches = Vec::new();
-                let mut match_count = 0usize;
-
-                for (idx, line) in text.lines().enumerate() {
-                    let ranges = find_line_ranges(line, &needle, match_case, compiled_regex.as_ref());
-                    if !ranges.is_empty() {
-                        match_count += ranges.len();
-                        if line_matches.len() < 20 {
-                            line_matches.push(LineMatch {
-                                line: idx + 1,
-                                text: line.to_string(),
-                                ranges,
-                            });
-                        }
-                    }
-                }
-
-                if match_count > 0 || title_matches {
-                    Some(SearchHit {
-                        path: path.clone(),
-                        title,
-                        match_count,
-                        lines: line_matches,
-                        title_matches,
-                    })
-                } else {
-                    None
-                }
+    pub fn rebuild_from_cached(
+        &mut self,
+        all_paths: &[String],
+        cached: Vec<(String, String, NoteInfo)>,
+        fresh: Vec<(String, String)>,
+    ) {
+        let parsed: Vec<(String, String, NoteInfo)> = fresh
+            .into_par_iter()
+            .map(|(path, text)| {
+                let info = note_parser::parse(&text);
+                (path, text, info)
             })
             .collect();
 
-        hits.sort_by(|a, b| {
-            b.title_matches
-                .cmp(&a.title_matches)
-                .then_with(|| b.match_count.cmp(&a.match_count))
-                .then_with(|| paths::natural_cmp(&a.title, &b.title))
-        });
-
-        let total_matches: usize = hits.iter().map(|h| h.match_count.max(usize::from(h.title_matches))).sum();
-        let truncated = hits.len() > 200;
-        hits.truncate(200);
-
-        SearchOutcome {
-            hits,
-            total_matches,
-            truncated,
-            error: None,
+        self.notes.clear();
+        self.texts.clear();
+        for (path, text, info) in cached.into_iter().chain(parsed) {
+            self.texts.insert(path.clone(), text);
+            self.notes.insert(path, info);
         }
+        self.rebuild_resolver(all_paths);
+        self.revision += 1;
+    }
+
+    pub fn mentions(&self, target_path: &str) -> Vec<crate::mentions::Mention> {
+        let mut terms = vec![paths::stem(target_path).to_string()];
+        if let Some(info) = self.notes.get(target_path) {
+            terms.extend(info.aliases.clone());
+        }
+        let mut hits: Vec<crate::mentions::Mention> = self
+            .texts
+            .par_iter()
+            .filter(|(p, _)| p.as_str() != target_path)
+            .flat_map(|(p, text)| crate::mentions::find_mentions_in_note(p, text, &terms))
+            .collect();
+        hits.sort_by(|a, b| paths::natural_cmp(&a.title, &b.title).then_with(|| a.line.cmp(&b.line)));
+        hits
+    }
+
+    pub fn notes_tagged_with(&self, tag: &str) -> Vec<String> {
+        let want = tag.trim().trim_start_matches('#').to_ascii_lowercase();
+        let prefix = format!("{want}/");
+        let mut out: Vec<String> = self
+            .notes
+            .iter()
+            .filter(|(_, info)| {
+                info.tags.iter().any(|t| {
+                    let tl = t.to_ascii_lowercase();
+                    tl == want || tl.starts_with(&prefix)
+                })
+            })
+            .map(|(p, _)| p.clone())
+            .collect();
+        out.sort_by(|a, b| paths::natural_cmp(a, b));
+        out
+    }
+
+    pub fn all_tasks_filtered(&self, include_done: bool, tag: Option<&str>) -> Vec<NoteTasks> {
+        let tag_lower = tag.map(|t| t.trim().trim_start_matches('#').to_ascii_lowercase());
+        let tag_prefix = tag_lower.as_ref().map(|t| format!("{t}/"));
+        let mut list: Vec<NoteTasks> = self
+            .notes
+            .iter()
+            .filter_map(|(path, info)| {
+                if info.tasks.is_empty() {
+                    return None;
+                }
+                if let Some(want) = &tag_lower {
+                    let has_tag = info.tags.iter().any(|t| {
+                        let tl = t.to_ascii_lowercase();
+                        tl == *want || tag_prefix.as_ref().is_some_and(|p| tl.starts_with(p))
+                    });
+                    if !has_tag {
+                        return None;
+                    }
+                }
+                let open = info.tasks.iter().filter(|t| !t.done).count();
+                let total = info.tasks.len();
+                let tasks: Vec<Task> = info
+                    .tasks
+                    .iter()
+                    .filter(|t| include_done || !t.done)
+                    .cloned()
+                    .collect();
+                if tasks.is_empty() {
+                    return None;
+                }
+                Some(NoteTasks {
+                    path: path.clone(),
+                    title: paths::stem(path).to_string(),
+                    tasks,
+                    open,
+                    total,
+                })
+            })
+            .collect();
+        list.sort_by(|a, b| paths::natural_cmp(&a.path, &b.path));
+        list
+    }
+
+    /// Parallel full-text search across every indexed note using Obsidian-style query syntax.
+    pub fn search(&self, query: &str, match_case: bool, use_regex: bool, max_lines: usize) -> SearchOutcome {
+        let slice: Vec<(String, &String, Option<&NoteInfo>)> = self
+            .texts
+            .iter()
+            .map(|(p, t)| (p.clone(), t, self.notes.get(p)))
+            .collect();
+        crate::vault_search::run_search(&slice, query, match_case, use_regex, max_lines)
     }
 }
 
-/// Finds UTF-16 code unit ranges matching the query on `line` (matching JS string indices).
-fn find_line_ranges(line: &str, needle: &str, match_case: bool, re: Option<&regex::Regex>) -> Vec<SearchRange> {
-    let mut ranges = Vec::new();
-    if let Some(regex) = re {
-        for m in regex.find_iter(line) {
-            if m.start() == m.end() {
-                continue;
-            }
-            let location = line[..m.start()].encode_utf16().count();
-            let length = line[m.start()..m.end()].encode_utf16().count();
-            ranges.push(SearchRange { location, length });
-        }
-        return ranges;
-    }
 
-    if needle.is_empty() {
-        return ranges;
-    }
-
-    let haystack = if match_case {
-        std::borrow::Cow::Borrowed(line)
-    } else {
-        std::borrow::Cow::Owned(line.to_lowercase())
-    };
-    let needle_utf16_len = needle.encode_utf16().count();
-    let mut start = 0;
-    while let Some(pos) = haystack[start..].find(needle) {
-        let byte_idx = start + pos;
-        let location = haystack[..byte_idx].encode_utf16().count();
-        ranges.push(SearchRange {
-            location,
-            length: needle_utf16_len,
-        });
-        start = byte_idx + needle.len();
-    }
-    ranges
-}

@@ -192,15 +192,6 @@ pub struct NoteDetails {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct QuickOpenNote {
-    pub path: String,
-    pub title: String,
-    pub aliases: Vec<String>,
-    pub tags: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct EditorCall {
     pub method: String,
     pub args: Vec<serde_json::Value>,

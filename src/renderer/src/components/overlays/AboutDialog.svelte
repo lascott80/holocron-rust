@@ -8,6 +8,8 @@
 
   interface AboutInfo {
     version: string;
+    tauri?: string;
+    rust?: string;
     electron: string;
     chrome: string;
     node: string;
@@ -27,6 +29,7 @@
 
   function versionText() {
     if (!info) return "";
+    if (info.tauri) return `Holocron ${info.version}\nTauri ${info.tauri} (Rust)\nWebView2\nWindows ${info.os}`;
     return `Holocron ${info.version}\nElectron ${info.electron}\nChromium ${info.chrome}\nNode.js ${info.node}\nWindows ${info.os}`;
   }
 
@@ -58,7 +61,11 @@
     </div>
 
     {#if info}
-      <p class="tech">Electron {info.electron} · Chromium {info.chrome} · Node.js {info.node}</p>
+      {#if info.tauri}
+        <p class="tech">Tauri {info.tauri} · Rust · WebView2</p>
+      {:else}
+        <p class="tech">Electron {info.electron} · Chromium {info.chrome} · Node.js {info.node}</p>
+      {/if}
     {/if}
     <p class="copyright">Copyright © 2026 Lawrence Scott</p>
   </div>

@@ -35,6 +35,7 @@ Produces a compact native Windows binary and NSIS installer in `src-tauri/target
 
 - [x] Tauri v2 shell, single-instance lock, Windows Mica, frameless titlebar controls, tray background mode
 - [x] `holocron-asset` protocol handler with vault confinement & HTTP Range streaming
-- [x] Pure Rust `holocron-core` crate: paths, note parser, parallel vault scan, backlinks, tags, tasks, graph data, parallel full-text search
-- [x] Vault opening (non-blocking background scan + index), tabs, back/forward, live editing & atomic save, note/folder create/rename/trash, bookmarks, folder watching, Windows registry fonts
-- [ ] Remaining parity items from `REQUIREMENTS.md`: incremental binary index cache (`redb`/`rusqlite`), link rewriting on move/rename, 3-way external change merge, version history, Quick Capture window + global shortcut, WebView2 PDF export & print, Windows `ISpellCheckerFactory`, Taskbar Jump List, and `tauri-plugin-updater`
+- [x] Pure Rust `holocron-core` crate: paths, note parser, parallel vault scan, backlinks, unlinked mentions, hierarchical tag tree + tag rename, tasks, graph data, Quick Open fuzzy ranking, daily notes + templates, wikilink rewriter, and Obsidian-style parallel search
+- [x] Binary index cache (`postcard`) skipping disk reads & parsing for unchanged notes on cold launch
+- [x] Vault opening (non-blocking), full tab management (pin/reorder/close-others/close-right/keyboard switching), live editing + atomic save, version history (`HIS-01…HIS-04`), CSS snippets (`.holocron/snippets/*.css`), Canvas & Base read/write, note/folder CRUD with link rewriting, Recycle Bin, bookmarks, folder watching, Windows registry fonts, native clipboard
+- [ ] Next parity items: split panes & stacked tabs & workspaces, 3-way external change merge + sync conflicts, attachment import/cleanup/organise, Quick Capture window + global shortcut (`Win+Alt+N`), WebView2 PDF export & print, Windows `ISpellCheckerFactory`, Taskbar Jump List, and `tauri-plugin-updater`

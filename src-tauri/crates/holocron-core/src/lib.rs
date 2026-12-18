@@ -1,10 +1,12 @@
 //! Pure Rust core engine for Holocron (no UI or Tauri dependencies).
-//!
-//! Mirrors `src/core/` from the TypeScript codebase so the backend can perform
-//! parallel vault scanning, note parsing, backlink indexing, and full-text
-//! search at native speed.
 
+pub mod daily_notes;
+pub mod link_rewriter;
+pub mod mentions;
 pub mod note_parser;
 pub mod paths;
+pub mod quick_open;
+pub mod tag_tree;
 pub mod vault_index;
 pub mod vault_scan;
+pub mod vault_search;

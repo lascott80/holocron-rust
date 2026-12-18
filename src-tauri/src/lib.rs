@@ -3,8 +3,11 @@
 mod assets;
 mod commands;
 mod fonts;
+mod history;
+mod index_cache;
 mod ipc;
 mod settings;
+mod snippets;
 mod store;
 mod vault;
 
