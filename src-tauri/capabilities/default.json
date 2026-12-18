@@ -13,6 +13,8 @@
     "core:window:allow-hide",
     "core:window:allow-set-focus",
     "dialog:default",
-    "opener:default"
+    "opener:default",
+    "global-shortcut:default",
+    "autostart:default"
   ]
 }

@@ -505,6 +505,8 @@ pub struct AppRuntime {
     pub vault: Option<Vault>,
     pub error_message: Option<String>,
     pub watcher: Option<Debouncer<RecommendedWatcher>>,
+    pub quick_capture_status: QuickCaptureView,
+    pub spelling: SpellingView,
     pub launched_at: Instant,
 }
 
@@ -532,6 +534,14 @@ impl AppRuntime {
             vault: None,
             error_message: None,
             watcher: None,
+            quick_capture_status: QuickCaptureView {
+                registered: false,
+                error: None,
+            },
+            spelling: SpellingView {
+                available: Vec::new(),
+                active: Vec::new(),
+            },
             launched_at,
         }
     }
@@ -582,14 +592,8 @@ impl AppRuntime {
                 show_prompt: false,
                 message: None,
             },
-            quick_capture: QuickCaptureView {
-                registered: false,
-                error: None,
-            },
-            spelling: SpellingView {
-                available: Vec::new(),
-                active: Vec::new(),
-            },
+            quick_capture: self.quick_capture_status.clone(),
+            spelling: self.spelling.clone(),
             snippets,
         }
     }

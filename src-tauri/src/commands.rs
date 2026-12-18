@@ -8,6 +8,7 @@ use base64::Engine;
 use chrono::{Duration as ChronoDuration, Local, NaiveDate};
 use serde_json::{json, Value};
 use tauri::{AppHandle, Manager, State};
+use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
 
@@ -24,10 +25,15 @@ use holocron_core::vault_scan::scan_vault;
 use holocron_core::vault_search;
 
 use crate::assets;
+use crate::capture;
+use crate::exporter;
 use crate::fonts;
 use crate::ipc::Workspace;
+use crate::jump_list;
+use crate::launch_args::LaunchArgs;
 use crate::page_title;
 use crate::snippets;
+use crate::spellcheck;
 use crate::vault::{
     emit_editor_call, emit_editor_call_pane, file_stat_ms, now_ms, open_note, open_vault_async,
     push_state, push_tree, write_atomic, OpenDoc, SharedApp, Tab,
@@ -61,13 +67,97 @@ pub async fn holocron_command(
         }
         "setSetting" => {
             if let (Some(key), Some(val)) = (args.first().and_then(|v| v.as_str()), args.get(1).cloned()) {
-                let mut rt = shared.lock();
-                rt.settings.apply_patch(key, val);
-                let s = rt.settings.clone();
-                rt.store.set("settings", &s);
+                let (updated_settings, key_owned) = {
+                    let mut rt = shared.lock();
+                    rt.settings.apply_patch(key, val);
+                    let s = rt.settings.clone();
+                    rt.store.set("settings", &s);
+                    (s, key.to_string())
+                };
+                match key_owned.as_str() {
+                    "quickCaptureEnabled" | "quickCaptureShortcut" => {
+                        capture::register_capture_shortcut(&app, &shared, false);
+                    }
+                    "spellCheck" | "spellCheckLanguages" => {
+                        let sp = spellcheck::spelling_view(&updated_settings);
+                        shared.lock().spelling = sp;
+                    }
+                    "launchAtLogin" => {
+                        let autolaunch = app.autolaunch();
+                        if updated_settings.launch_at_login {
+                            let _ = autolaunch.enable();
+                        } else {
+                            let _ = autolaunch.disable();
+                        }
+                    }
+                    _ => {}
+                }
             }
             push_state(&app, &shared);
             Ok(Value::Null)
+        }
+        // ---- Quick Capture, Export (HTML/PDF/Print), Spellcheck ----
+        "quickCapture" => {
+            capture::show_capture_window(&app, &shared);
+            Ok(Value::Null)
+        }
+        "captureInfo" => Ok(capture::capture_info(&shared)),
+        "captureSave" => {
+            let text = args.first().and_then(|v| v.as_str()).unwrap_or("");
+            let target = args.get(1).and_then(|v| v.as_str()).unwrap_or("daily");
+            Ok(capture::save_capture(&app, &shared, text, target))
+        }
+        "captureHide" => {
+            let discard = args.first().and_then(|v| v.as_bool()).unwrap_or(false);
+            capture::hide_capture_window(&app, &shared, discard);
+            Ok(Value::Null)
+        }
+        "suspendCaptureShortcut" => {
+            let suspended = args.first().and_then(|v| v.as_bool()).unwrap_or(false);
+            capture::register_capture_shortcut(&app, &shared, suspended);
+            Ok(Value::Null)
+        }
+        "exportNote" => {
+            let format = args.first().and_then(|v| v.as_str()).unwrap_or("pdf").to_string();
+            let html = args.get(1).and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let title = shared
+                .lock()
+                .vault
+                .as_ref()
+                .and_then(|v| v.active_path().map(|p| paths::stem(p).to_string()))
+                .unwrap_or_else(|| "Note".to_string());
+            let app_exp = app.clone();
+            let title_exp = title.clone();
+            let fmt_exp = format.clone();
+            let res = tauri::async_runtime::spawn_blocking(move || {
+                exporter::export_note(&app_exp, &fmt_exp, &html, &title_exp)
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+            match res {
+                Ok(Some(_file)) => {
+                    if let Some(v) = shared.lock().vault.as_mut() {
+                        v.show_toast(format!("Exported “{title}” as {}", format.to_uppercase()), false);
+                    }
+                    push_state(&app, &shared);
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    shared.lock().error_message = Some(format!("Couldn’t export “{title}”: {err}"));
+                    push_state(&app, &shared);
+                }
+            }
+            Ok(Value::Null)
+        }
+        "addToDictionary" => {
+            let word = args.first().and_then(|v| v.as_str()).unwrap_or("");
+            let langs = shared.lock().spelling.active.clone();
+            Ok(json!(spellcheck::add_word_to_dictionary(word, &langs)))
+        }
+        "removeFromDictionary" => {
+            let word = args.first().and_then(|v| v.as_str()).unwrap_or("");
+            let langs = shared.lock().spelling.active.clone();
+            Ok(json!(spellcheck::remove_word_from_dictionary(word, &langs)))
         }
         "listFonts" => Ok(serde_json::to_value(fonts::list_installed_fonts()).unwrap()),
         "reloadSnippets" => {
@@ -2947,5 +3037,85 @@ fn split_and_show(
     };
     if split_ok {
         push_state(app, shared);
+    }
+}
+
+pub fn refresh_jump_list_async(shared: &SharedApp) {
+    let notes: Vec<(String, String)> = {
+        let rt = shared.lock();
+        rt.vault
+            .as_ref()
+            .map(|v| {
+                v.recent_notes
+                    .iter()
+                    .take(8)
+                    .map(|rel| (paths::stem(rel).to_string(), v.abs(rel).to_string_lossy().to_string()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    std::thread::spawn(move || {
+        jump_list::update_jump_list(&notes);
+    });
+}
+
+pub fn handle_launch_args(app: &AppHandle, shared: &SharedApp, args: &LaunchArgs, is_initial: bool) {
+    let show_main = || {
+        if let Some(win) = app.get_webview_window("main") {
+            let _ = win.unminimize();
+            let _ = win.show();
+            let _ = win.set_focus();
+        }
+    };
+
+    if args.capture {
+        capture::show_capture_window(app, shared);
+        if !args.new_note && !args.today && args.open.is_none() {
+            return;
+        }
+    }
+    if args.today {
+        show_main();
+        open_daily_for(app, shared, Local::now().date_naive(), false);
+    }
+    if args.new_note {
+        show_main();
+        if let Some(rel) = create_untitled_note(shared, "", "") {
+            push_tree(app, shared);
+            open_note(app, shared, &rel, false);
+            emit_editor_call(app, "focus", vec![]);
+        }
+    }
+    if let Some(ref raw_file) = args.open {
+        show_main();
+        let pb = PathBuf::from(raw_file);
+        if let Ok(canon) = pb.canonicalize() {
+            let rel_match = {
+                let rt = shared.lock();
+                rt.vault.as_ref().and_then(|v| {
+                    let root_c = v.root.canonicalize().ok()?;
+                    let stripped = canon.strip_prefix(&root_c).ok()?;
+                    Some(stripped.to_string_lossy().replace('\\', "/"))
+                })
+            };
+            if let Some(rel) = rel_match {
+                open_note(app, shared, &rel, false);
+            }
+        }
+    }
+    if !is_initial && !args.has_actions() && !args.hidden {
+        show_main();
+    }
+}
+
+pub fn trigger_today(app: &AppHandle, shared: &SharedApp) {
+    open_daily_for(app, shared, Local::now().date_naive(), false);
+}
+
+pub fn trigger_new_note(app: &AppHandle, shared: &SharedApp) {
+    if let Some(rel) = create_untitled_note(shared, "", "") {
+        push_tree(app, shared);
+        open_note(app, shared, &rel, false);
+        emit_editor_call(app, "focus", vec![]);
     }
 }

@@ -1,14 +1,19 @@
 //! Holocron Tauri v2 application entry point.
 
 mod assets;
+mod capture;
 mod commands;
+mod exporter;
 mod fonts;
 mod history;
 mod index_cache;
 mod ipc;
+mod jump_list;
+mod launch_args;
 mod page_title;
 mod settings;
 mod snippets;
+mod spellcheck;
 mod store;
 mod vault;
 
@@ -21,12 +26,16 @@ use tauri::{
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     Manager, WindowEvent,
 };
+use tauri_plugin_autostart::MacosLauncher;
 
-use crate::vault::{open_vault_async, AppRuntime, SharedApp};
+use crate::launch_args::parse_launch_args;
+use crate::vault::{open_vault_async, push_state, AppRuntime, SharedApp};
 
 pub fn run() {
     let launched_at = Instant::now();
+    let initial_args = parse_launch_args(std::env::args());
     let shared: SharedApp = Arc::new(Mutex::new(AppRuntime::new(launched_at)));
+    let shared_for_single = shared.clone();
     let shared_for_protocol = shared.clone();
     let shared_for_setup = shared.clone();
     let shared_for_close = shared.clone();
@@ -34,12 +43,14 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            if let Some(win) = app.get_webview_window("main") {
-                let _ = win.unminimize();
-                let _ = win.show();
-                let _ = win.set_focus();
-            }
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .plugin(tauri_plugin_autostart::init(
+            MacosLauncher::LaunchAgent,
+            Some(vec!["--hidden"]),
+        ))
+        .plugin(tauri_plugin_single_instance::init(move |app, argv, _cwd| {
+            let args = parse_launch_args(&argv);
+            commands::handle_launch_args(app, &shared_for_single, &args, false);
         }))
         .manage(shared)
         .register_uri_scheme_protocol("holocron-asset", move |_ctx, request| {
@@ -60,6 +71,16 @@ pub fn run() {
                 launched_at.elapsed().as_millis()
             );
 
+            let start_hidden = {
+                let rt = shared_for_setup.lock();
+                rt.settings.run_in_background
+                    && (initial_args.hidden
+                        || (initial_args.capture
+                            && !initial_args.new_note
+                            && !initial_args.today
+                            && initial_args.open.is_none()))
+            };
+
             if let Some(window) = app.get_webview_window("main") {
                 #[cfg(windows)]
                 {
@@ -67,55 +88,88 @@ pub fn run() {
                     let _ = window_vibrancy::apply_tabbed(&window, Some(is_dark));
                 }
 
-                // Show window promptly even if the welcome screen is displayed (no vault open).
-                let win_show = window.clone();
-                std::thread::spawn(move || {
-                    std::thread::sleep(std::time::Duration::from_millis(120));
-                    let _ = win_show.show();
-                });
+                if !start_hidden {
+                    let win_show = window.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                        let _ = win_show.show();
+                    });
+                }
 
-                // System tray icon for background mode.
-                if let Ok(open_item) = MenuItem::with_id(app, "open", "Open Holocron", true, None::<&str>) {
-                    if let Ok(quit_item) = MenuItem::with_id(app, "quit", "Quit Holocron", true, None::<&str>) {
-                        if let Ok(menu) = Menu::with_items(app, &[&open_item, &quit_item]) {
-                            let mut builder = TrayIconBuilder::new()
-                                .tooltip("Holocron")
-                                .menu(&menu)
-                                .on_menu_event(|app, event| match event.id.as_ref() {
-                                    "open" => {
-                                        if let Some(win) = app.get_webview_window("main") {
-                                            let _ = win.unminimize();
-                                            let _ = win.show();
-                                            let _ = win.set_focus();
-                                        }
+                // System tray icon with Quick Capture, Today's Note, New Note, Open, and Quit.
+                if let (Ok(capture_i), Ok(today_i), Ok(new_i), Ok(open_i), Ok(quit_i)) = (
+                    MenuItem::with_id(app, "capture", "Quick Capture", true, None::<&str>),
+                    MenuItem::with_id(app, "today", "Today’s Note", true, None::<&str>),
+                    MenuItem::with_id(app, "new_note", "New Note", true, None::<&str>),
+                    MenuItem::with_id(app, "open", "Open Holocron", true, None::<&str>),
+                    MenuItem::with_id(app, "quit", "Quit Holocron", true, None::<&str>),
+                ) {
+                    if let Ok(menu) = Menu::with_items(app, &[&capture_i, &today_i, &new_i, &open_i, &quit_i]) {
+                        let shared_menu = shared_for_setup.clone();
+                        let mut builder = TrayIconBuilder::new()
+                            .tooltip("Holocron")
+                            .menu(&menu)
+                            .on_menu_event(move |app, event| {
+                                let show = || {
+                                    if let Some(win) = app.get_webview_window("main") {
+                                        let _ = win.unminimize();
+                                        let _ = win.show();
+                                        let _ = win.set_focus();
                                     }
+                                };
+                                match event.id.as_ref() {
+                                    "capture" => capture::show_capture_window(app, &shared_menu),
+                                    "today" => {
+                                        show();
+                                        commands::trigger_today(app, &shared_menu);
+                                    }
+                                    "new_note" => {
+                                        show();
+                                        commands::trigger_new_note(app, &shared_menu);
+                                    }
+                                    "open" => show(),
                                     "quit" => {
+                                        shared_menu.lock().save_all();
                                         app.exit(0);
                                     }
                                     _ => {}
-                                })
-                                .on_tray_icon_event(|tray, event| {
-                                    if let TrayIconEvent::Click {
-                                        button: MouseButton::Left,
-                                        button_state: MouseButtonState::Up,
-                                        ..
-                                    } = event
-                                    {
-                                        if let Some(win) = tray.app_handle().get_webview_window("main") {
-                                            let _ = win.unminimize();
-                                            let _ = win.show();
-                                            let _ = win.set_focus();
-                                        }
+                                }
+                            })
+                            .on_tray_icon_event(|tray, event| {
+                                if let TrayIconEvent::Click {
+                                    button: MouseButton::Left,
+                                    button_state: MouseButtonState::Up,
+                                    ..
+                                } = event
+                                {
+                                    if let Some(win) = tray.app_handle().get_webview_window("main") {
+                                        let _ = win.unminimize();
+                                        let _ = win.show();
+                                        let _ = win.set_focus();
                                     }
-                                });
-                            if let Some(icon) = app.default_window_icon() {
-                                builder = builder.icon(icon.clone());
-                            }
-                            let _ = builder.build(app);
+                                }
+                            });
+                        if let Some(icon) = app.default_window_icon() {
+                            builder = builder.icon(icon.clone());
                         }
+                        let _ = builder.build(app);
                     }
                 }
             }
+
+            // Register global Quick Capture shortcut.
+            capture::register_capture_shortcut(app.handle(), &shared_for_setup, false);
+
+            // Load Windows native spellcheck languages & Jump List off the critical path.
+            let app_bg = app.handle().clone();
+            let shared_bg = shared_for_setup.clone();
+            std::thread::spawn(move || {
+                let settings = shared_bg.lock().settings.clone();
+                let sp = spellcheck::spelling_view(&settings);
+                shared_bg.lock().spelling = sp;
+                push_state(&app_bg, &shared_bg);
+                commands::refresh_jump_list_async(&shared_bg);
+            });
 
             // Reopen last vault asynchronously (never blocks window creation!).
             let last_vault = {
@@ -128,6 +182,10 @@ pub fn run() {
             };
             if let Some(root) = last_vault {
                 open_vault_async(app.handle().clone(), shared_for_setup.clone(), root);
+            }
+
+            if initial_args.has_actions() {
+                commands::handle_launch_args(app.handle(), &shared_for_setup, &initial_args, true);
             }
 
             Ok(())
