@@ -45,6 +45,14 @@ struct SavedWindowBounds {
     maximized: Option<bool>,
 }
 
+/// Tracks the main window's latest logical bounds from `Resized`/`Moved` event payloads
+/// without ever calling blocking `window.*` getters synchronously inside `on_window_event`.
+#[derive(Debug, Clone)]
+struct LiveBounds {
+    scale: f64,
+    bounds: SavedWindowBounds,
+}
+
 pub fn apply_window_theme(window: &tauri::WebviewWindow, is_dark: bool) {
     #[cfg(windows)]
     {
@@ -56,39 +64,27 @@ pub fn apply_window_theme(window: &tauri::WebviewWindow, is_dark: bool) {
     }
 }
 
-fn save_window_bounds(window: &tauri::Window, shared: &SharedApp) {
-    let Ok(maximized) = window.is_maximized() else { return };
-    if window.is_minimized().unwrap_or(false) {
-        return;
-    }
-    if let (Ok(size), Ok(pos), Ok(scale)) = (
-        window.inner_size(),
-        window.outer_position(),
-        window.scale_factor(),
-    ) {
-        let w = ((size.width as f64) / scale).round().max(720.0) as u32;
-        let h = ((size.height as f64) / scale).round().max(480.0) as u32;
-        let x = ((pos.x as f64) / scale).round() as i32;
-        let y = ((pos.y as f64) / scale).round() as i32;
-        let bounds = SavedWindowBounds {
-            x: Some(x),
-            y: Some(y),
-            width: w,
-            height: h,
-            maximized: Some(maximized),
-        };
-        shared.lock().store.set(WINDOW_BOUNDS_KEY, &bounds);
-    }
-}
-
 pub fn run() {
     let launched_at = Instant::now();
     let initial_args = parse_launch_args(std::env::args());
     let shared: SharedApp = Arc::new(Mutex::new(AppRuntime::new(launched_at)));
+    let live_bounds = Arc::new(Mutex::new(LiveBounds {
+        scale: 1.0,
+        bounds: SavedWindowBounds {
+            x: None,
+            y: None,
+            width: 1280,
+            height: 820,
+            maximized: Some(false),
+        },
+    }));
+
     let shared_for_single = shared.clone();
     let shared_for_protocol = shared.clone();
     let shared_for_setup = shared.clone();
     let shared_for_events = shared.clone();
+    let bounds_for_setup = live_bounds.clone();
+    let bounds_for_events = live_bounds.clone();
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -133,15 +129,23 @@ pub fn run() {
             };
 
             if let Some(window) = app.get_webview_window("main") {
-                // Detect initial OS light/dark theme.
+                // Detect initial OS light/dark theme and scale factor before the event loop starts.
                 if let Ok(theme) = window.theme() {
                     shared_for_setup.lock().os_is_dark = matches!(theme, Theme::Dark);
+                }
+                if let Ok(scale) = window.scale_factor() {
+                    bounds_for_setup.lock().scale = scale.max(0.5);
                 }
                 let is_dark = shared_for_setup.lock().is_dark();
                 apply_window_theme(&window, is_dark);
 
-                // Restore saved window bounds & maximized state.
-                if let Some(saved) = shared_for_setup.lock().store.get::<SavedWindowBounds>(WINDOW_BOUNDS_KEY) {
+                // Read saved bounds and drop the mutex BEFORE calling any Win32 window mutations.
+                let saved_bounds = shared_for_setup
+                    .lock()
+                    .store
+                    .get::<SavedWindowBounds>(WINDOW_BOUNDS_KEY);
+                if let Some(saved) = saved_bounds {
+                    bounds_for_setup.lock().bounds = saved.clone();
                     let w = saved.width.max(720);
                     let h = saved.height.max(480);
                     let _ = window.set_size(Size::Logical(LogicalSize::new(w as f64, h as f64)));
@@ -262,28 +266,54 @@ pub fn run() {
             if window.label() != "main" {
                 return;
             }
+            // IMPORTANT: Never call blocking `window.*` getters synchronously here —
+            // `on_window_event` runs inside tao's main Win32 event loop.
             match event {
+                WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                    bounds_for_events.lock().scale = (*scale_factor).max(0.5);
+                }
+                WindowEvent::Resized(size) => {
+                    if size.width > 0 && size.height > 0 {
+                        let mut lb = bounds_for_events.lock();
+                        let scale = lb.scale;
+                        lb.bounds.width = ((size.width as f64) / scale).round().max(720.0) as u32;
+                        lb.bounds.height = ((size.height as f64) / scale).round().max(480.0) as u32;
+                    }
+                }
+                WindowEvent::Moved(pos) => {
+                    if pos.x > -10000 && pos.y > -10000 {
+                        let mut lb = bounds_for_events.lock();
+                        let scale = lb.scale;
+                        lb.bounds.x = Some(((pos.x as f64) / scale).round() as i32);
+                        lb.bounds.y = Some(((pos.y as f64) / scale).round() as i32);
+                    }
+                }
                 WindowEvent::ThemeChanged(theme) => {
                     let is_dark = {
                         let mut rt = shared_for_events.lock();
                         rt.os_is_dark = matches!(theme, Theme::Dark);
                         rt.is_dark()
                     };
-                    if let Some(wv) = window.app_handle().get_webview_window("main") {
-                        apply_window_theme(&wv, is_dark);
-                    }
-                    push_state(window.app_handle(), &shared_for_events);
-                }
-                WindowEvent::Resized(_) | WindowEvent::Moved(_) => {
-                    save_window_bounds(window, &shared_for_events);
+                    let app_h = window.app_handle().clone();
+                    let shared_t = shared_for_events.clone();
+                    std::thread::spawn(move || {
+                        if let Some(wv) = app_h.get_webview_window("main") {
+                            apply_window_theme(&wv, is_dark);
+                        }
+                        push_state(&app_h, &shared_t);
+                    });
                 }
                 WindowEvent::Focused(false) => {
-                    shared_for_events.lock().save_all();
+                    let shared_f = shared_for_events.clone();
+                    std::thread::spawn(move || {
+                        shared_f.lock().save_all();
+                    });
                 }
                 WindowEvent::CloseRequested { api, .. } => {
-                    save_window_bounds(window, &shared_for_events);
+                    let snapshot_bounds = bounds_for_events.lock().bounds.clone();
                     let run_in_bg = {
                         let mut rt = shared_for_events.lock();
+                        rt.store.set(WINDOW_BOUNDS_KEY, &snapshot_bounds);
                         rt.save_all();
                         rt.settings.run_in_background
                     };
