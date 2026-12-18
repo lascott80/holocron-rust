@@ -504,6 +504,13 @@ pub async fn holocron_command(
                 if paths::is_note(path) || paths::is_viewer_file(path) {
                     open_note(&app, &shared, path, new_tab);
                 } else {
+                    let abs_file = shared.lock().vault.as_ref().map(|v| v.abs(path));
+                    if let Some(f) = abs_file {
+                        if f.is_file() {
+                            let _ = app.opener().open_path(f.to_string_lossy().to_string(), None::<&str>);
+                            return Ok(Value::Null);
+                        }
+                    }
                     if let Some(v) = shared.lock().vault.as_mut() {
                         v.selection = Some(path.to_string());
                     }
@@ -801,8 +808,14 @@ pub async fn holocron_command(
                 let line = args.get(1).and_then(|v| v.as_u64()).unwrap_or(1);
                 let from = args.get(2).and_then(|v| v.as_u64()).unwrap_or(0);
                 let to = args.get(3).and_then(|v| v.as_u64()).unwrap_or(0);
-                open_note(&app, &shared, path, false);
-                emit_editor_call(&app, "reveal", vec![json!(line), json!(from), json!(to)]);
+                if paths::is_note(path) || paths::is_viewer_file(path) {
+                    open_note(&app, &shared, path, false);
+                    emit_editor_call(&app, "reveal", vec![json!(line), json!(from), json!(to)]);
+                } else if let Some(abs_file) = shared.lock().vault.as_ref().map(|v| v.abs(path)) {
+                    if abs_file.is_file() {
+                        let _ = app.opener().open_path(abs_file.to_string_lossy().to_string(), None::<&str>);
+                    }
+                }
             }
             Ok(Value::Null)
         }
@@ -3042,6 +3055,7 @@ pub fn holocron_editor_message(
                 let auto_title_on = rt.settings.name_notes_from_first_line;
                 let update_headings_on = rt.settings.update_heading_links;
                 let with_times = matches!(rt.settings.file_sort.as_str(), "modified" | "created");
+                let cdir = rt.cache_dir();
                 if let Some(v) = rt.vault.as_mut() {
                     let prev_headings = v.index.notes.get(id).map(|i| i.headings.clone());
                     let abs = v.abs(id);
@@ -3063,6 +3077,17 @@ pub fn holocron_editor_message(
                     let all_paths = v.all_notes.clone();
                     v.index.update_note(id, text.to_string(), &all_paths);
                     v.index_revision += 1;
+                    if saved {
+                        if let Some(info) = v.index.notes.get(id).cloned() {
+                            let cdir_bg = cdir.clone();
+                            let vroot = v.root.clone();
+                            let rel_c = id.to_string();
+                            let txt_c = text.to_string();
+                            std::thread::spawn(move || {
+                                crate::index_cache::upsert_single_note(&cdir_bg, &vroot, &rel_c, &txt_c, &info);
+                            });
+                        }
+                    }
 
                     // Update [[Note#Old Heading]] fragment links when a single heading is renamed.
                     if update_headings_on {
@@ -3634,21 +3659,56 @@ pub fn handle_launch_args(app: &AppHandle, shared: &SharedApp, args: &LaunchArgs
             emit_editor_call(app, "focus", vec![]);
         }
     }
+    if let Some(ref wanted_vault) = args.vault {
+        let matched_root = {
+            let rt = shared.lock();
+            rt.recent_vaults.iter().find(|r| {
+                r.eq_ignore_ascii_case(wanted_vault)
+                    || PathBuf::from(r)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|name| name.eq_ignore_ascii_case(wanted_vault))
+            })
+            .cloned()
+        };
+        if let Some(root) = matched_root {
+            let already_open = shared
+                .lock()
+                .vault
+                .as_ref()
+                .is_some_and(|v| v.root.to_string_lossy().eq_ignore_ascii_case(&root));
+            if !already_open {
+                open_vault_async(app.clone(), shared.clone(), root);
+            }
+        }
+    }
     if let Some(ref raw_file) = args.open {
         show_main();
         let pb = PathBuf::from(raw_file);
-        if let Ok(canon) = pb.canonicalize() {
-            let rel_match = {
-                let rt = shared.lock();
-                rt.vault.as_ref().and_then(|v| {
-                    let root_c = v.root.canonicalize().ok()?;
-                    let stripped = canon.strip_prefix(&root_c).ok()?;
-                    Some(stripped.to_string_lossy().replace('\\', "/"))
-                })
-            };
-            if let Some(rel) = rel_match {
-                open_note(app, shared, &rel, false);
+        if pb.is_absolute() {
+            if let Ok(canon) = pb.canonicalize() {
+                let rel_match = {
+                    let rt = shared.lock();
+                    rt.vault.as_ref().and_then(|v| {
+                        let root_c = v.root.canonicalize().ok()?;
+                        let stripped = canon.strip_prefix(&root_c).ok()?;
+                        Some(stripped.to_string_lossy().replace('\\', "/"))
+                    })
+                };
+                if let Some(rel) = rel_match {
+                    open_note(app, shared, &rel, false);
+                }
             }
+        } else {
+            // Vault-relative note path from a `holocron://open?file=...` deep link.
+            let clean = raw_file.replace('\\', "/");
+            let resolved = shared
+                .lock()
+                .vault
+                .as_ref()
+                .and_then(|v| v.index.resolve_link(&clean))
+                .unwrap_or(clean);
+            open_note(app, shared, &resolved, false);
         }
     }
     if !is_initial && !args.has_actions() && !args.hidden {

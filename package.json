@@ -1,7 +1,7 @@
 {
   "name": "holocron-rust",
   "productName": "Holocron",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "A fast, plain-files markdown notes app in the style of Obsidian — powered by Rust & Tauri",
   "author": {
     "name": "Lawrence Scott",

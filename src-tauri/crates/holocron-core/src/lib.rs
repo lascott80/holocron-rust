@@ -15,6 +15,7 @@ pub mod properties;
 pub mod quick_open;
 pub mod sync_conflicts;
 pub mod tag_tree;
+pub mod trigram;
 pub mod vault_index;
 pub mod vault_scan;
 pub mod vault_search;

@@ -1,17 +1,42 @@
 # Holocron (Rust / Tauri)
 
-A fast, plain-files markdown notes app in the style of Obsidian — built on **Rust + Tauri v2** (WebView2) with the **Svelte 5** UI and **CodeMirror 6** live-preview editor carried over from [holocron-win](https://github.com/lascott80/holocron-win).
+A fast, 100% local plain-files Markdown workspace in the style of Obsidian — built on **Rust + Tauri v2** with the **Svelte 5** UI and **CodeMirror 6** live-preview editor carried over from [holocron-win](https://github.com/lascott80/holocron-win).
 
-A vault is an ordinary folder of `.md` files; there is no database. The full behavior spec lives in [REQUIREMENTS.md](REQUIREMENTS.md).
+A vault is an ordinary folder of `.md` files with zero cloud sync and zero lock-in. The full behavior spec lives in [REQUIREMENTS.md](REQUIREMENTS.md).
+
+## Screenshots
+
+### Dark Mode — Live Preview, Callouts, Bookmarks, Tags & Outline
+![Holocron Dark Mode](docs/screenshots/holocron-dark.png)
+
+### Light Mode — Local Graph, Backlinks & Outgoing Links
+![Holocron Light Mode](docs/screenshots/holocron-light.png)
+
+## Why Rust + Tauri v2?
+
+| Metric | Electron (`holocron-win`) | Holocron Rust (`v0.2.0`) |
+| --- | --- | --- |
+| Windows installer (NSIS) | ~233 MB | **4.91 MB** |
+| Standalone binary | ~180 MB unpacked | **9.23 MB** |
+| Cold startup (setup / vault indexed) | ~1,800 ms | **~202 ms / ~218 ms** |
+| Idle memory footprint | ~180–350 MB | **~45 MB** |
+
+## Highlights (`v0.2.0`)
+
+- **100% Local PDF & Screenshot Search:** Extracts text from vault PDFs using pure-Rust `lopdf` and indexes pasted screenshots/images offline with Windows' built-in WinRT OCR (`Windows.Media.Ocr`) — nothing ever leaves your vault folder.
+- **Built for 50k+ Notes:** Incremental `redb` cache (`notes_v1` + `media_text_v1`) with single-note O(1) updates, trigram candidate pre-filtering, and BM25 relevance ranking.
+- **Deep Links & File Associations:** Supports `holocron://open?vault=...&file=...`, `holocron://today`, `holocron://new-note`, and `holocron://capture`, plus `.md` / `.markdown` file associations and CLI flags (`--open`, `--new-note`, `--today`, `--capture`, `--hidden`).
+- **Windows & Linux Builds:** Automated GitHub Actions releases for Windows (`x64` & `arm64` NSIS installers) and Linux (`.deb` & `.AppImage`).
+- **Full Feature Parity:** Live preview CodeMirror 6 editor (tables, callouts, KaTeX math, Mermaid diagrams, Canvas & Bases), backlinks, unlinked mentions, local & global d3-force graph, split panes, stacked tabs, workspaces, 3-way external merge, version history, CSS snippets, attachment hygiene, Quick Capture (`Win+Alt+N`), native Windows spellcheck, Jump List, WebView2 PDF/HTML export, and GitHub Releases auto-updater.
 
 ## Architecture
 
-- `src-tauri/crates/holocron-core/` — Pure Rust core engine: natural path helpers, fast markdown parser (frontmatter, headings, wikilinks, tags, tasks), parallel `rayon` vault scanner, in-memory index, backlinks, graph data, and parallel full-text search.
-- `src-tauri/src/` — Tauri v2 desktop backend: vault lifecycle, atomic file writes, `notify` folder watcher, vault-confined `holocron-asset` URI scheme with HTTP Range support, Windows Registry font enumeration, Mica vibrancy, system tray, single-instance lock, and IPC command dispatcher.
+- `src-tauri/crates/holocron-core/` — Pure Rust core engine: natural path helpers, fast Markdown parser (frontmatter, headings, wikilinks, tags, tasks), parallel `rayon` vault scanner, in-memory index, trigram index + BM25 search, backlinks, unlinked mentions, graph data, link rewriter, 3-way merge, and split-pane layout tree.
+- `src-tauri/src/` — Tauri v2 desktop backend: vault lifecycle, incremental `redb` cache, offline PDF & WinRT OCR indexer, atomic writes, `notify` watcher, vault-confined `holocron-asset` URI scheme with HTTP Range streaming, deep-link / CLI router, Windows Mica vibrancy, native spellcheck, Jump List, Quick Capture, WebView2 PDF/HTML export, and auto-updater.
 - `src/renderer/` — Window chrome in Svelte 5, connected to Rust via `src/renderer/src/lib/host.ts`.
-- `src/editor/` — CodeMirror 6 live-preview editor (shared with the Mac app).
+- `src/editor/` — CodeMirror 6 live-preview editor.
 - `src/shared/` & `src/core/` — Shared TypeScript types, themes, hotkeys, and pure frontend helpers.
-- `tests/` — Vitest suites for core/editor (`npm test`) and Cargo tests for Rust (`cargo test` in `src-tauri`).
+- `tests/` & `scripts/` — Vitest suites (`npm test`), Cargo tests (`cargo test`), automated release smoke test (`scripts/smoke-rust.mjs`), and startup benchmark (`scripts/bench-startup.mjs`).
 
 ## Developing
 
@@ -23,20 +48,12 @@ npm test               # Vitest unit tests
 cargo test --manifest-path src-tauri/Cargo.toml --workspace
 ```
 
-## Building a release
+## Building a Release
 
 ```bash
 npm run tauri:build
+node scripts/smoke-rust.mjs
+node scripts/bench-startup.mjs 3
 ```
 
-Produces a compact native Windows binary and NSIS installer in `src-tauri/target/release/bundle/nsis/`.
-
-## Migration Status (from Electron)
-
-- [x] Tauri v2 shell, single-instance lock, Windows Mica, frameless titlebar controls, tray background mode
-- [x] `holocron-asset` protocol handler with vault confinement & HTTP Range streaming
-- [x] Pure Rust `holocron-core` crate: paths, note parser, parallel vault scan, backlinks, unlinked mentions + link conversion, hierarchical tag tree + tag rename, tasks, graph data, Quick Open fuzzy ranking, daily notes + templates, wikilink rewriter, frontmatter property editing, attachments, split-pane layout tree, 3-way line merge, sync conflict detection, and Obsidian-style parallel search + replace
-- [x] Binary index cache (`postcard`) skipping disk reads & parsing for unchanged notes on cold launch
-- [x] Full tab management, split panes, stacked tabs, workspaces, external-change auto-reload + 3-way merge + conflict resolution, sync conflict sheets, version history (`HIS-01…HIS-04`), CSS snippets, Canvas & Base read/write + `baseRows`, Note Composer (`extractSelection`, `mergeNote`, `splitAtHeading`), auto-titling from first line, heading-rename link updates, attachments & pasted screenshots, attachment hygiene (`Clean Up Unused`, `Organise Attachments`, `Empty Unused`, `Undo` via `.holocron/attachment-log.json`), OS file drag-and-drop, page title fetching, native clipboard, persistent rotating logs (`%APPDATA%\Holocron\logs\holocron.log`), interactive toast actions
-- [x] Windows native integrations: window bounds & maximized persistence, live OS light/dark theme & Mica sync, Quick Capture window (`capture.html`) + global shortcut (`Win+Alt+N`), WebView2 PDF/HTML export & print, Windows `ISpellCheckerFactory` spellcheck + suggestions + user dictionary, Win32 `ICustomDestinationList` Taskbar Jump List, `tauri-plugin-autostart`, Windows Registry fonts, CLI launch args (`--open`, `--new-note`, `--today`, `--capture`, `--hidden`)
-- [x] GitHub Releases auto-updater (`checkForUpdates`, `downloadUpdate`, `installUpdate`, `skipUpdate`, `dismissUpdate`, `openReleasePage`) and dual-arch (`x64` + `arm64`) CI & draft release workflow (`.github/workflows/ci.yml`)
+Produces a compact native binary and installer in `src-tauri/target/release/bundle/`.

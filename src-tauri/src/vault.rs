@@ -26,13 +26,14 @@ use holocron_core::vault_index::VaultIndex;
 use holocron_core::vault_scan::{scan_vault, TreeNode};
 
 use crate::history::NoteHistory;
-use crate::index_cache::BinaryIndexCache;
+use crate::index_cache::IncrementalCache;
 use crate::ipc::{
     AppState, ConflictView, DocView, EditorCall, NoteDetails, PaneInfo, PropertySummary,
     QuickCaptureView, RecentVault, SnippetView, SpellingView, TabView, ToastView, VaultView,
     Workspace, CH_EDITOR_CALL, CH_STATE, CH_TREE,
 };
 use crate::log;
+use crate::media_index;
 use crate::settings::Settings;
 use crate::snippets;
 use crate::store::FileStore;
@@ -561,9 +562,15 @@ pub type SharedApp = Arc<Mutex<AppRuntime>>;
 
 impl AppRuntime {
     pub fn new(launched_at: Instant) -> Self {
-        let data_dir = dirs::config_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("Holocron");
+        let data_dir = std::env::var("HOLOCRON_USER_DATA")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                dirs::config_dir()
+                    .unwrap_or_else(|| PathBuf::from("."))
+                    .join("Holocron")
+            });
         let store = FileStore::open(data_dir.join("holocron.json"));
         let settings = store.get::<Settings>("settings").unwrap_or_default();
         let recent_vaults: Vec<String> = store
@@ -742,6 +749,7 @@ pub fn open_vault_async(app: AppHandle, shared: SharedApp, root_str: String) {
         let scan_ms = t0.elapsed().as_millis();
 
         let note_paths = scan.notes.clone();
+        let attachment_paths = scan.attachments.clone();
         let note_to_open = saved_note
             .filter(|p| note_paths.iter().any(|n| n == p))
             .or_else(|| note_paths.first().cloned());
@@ -768,9 +776,9 @@ pub fn open_vault_async(app: AppHandle, shared: SharedApp, root_str: String) {
             open_note(&app_bg, &shared_bg, &note_path, false);
         }
 
-        // Load binary index cache so unchanged notes skip both disk reads and parsing!
+        // Load incremental redb cache so unchanged notes skip both disk reads and parsing!
         let t1 = Instant::now();
-        let cache = BinaryIndexCache::load(&cache_dir, &root);
+        let cache = IncrementalCache::open(&cache_dir, &root);
 
         enum Loaded {
             Hit(String, String, holocron_core::note_parser::NoteInfo),
@@ -781,7 +789,7 @@ pub fn open_vault_async(app: AppHandle, shared: SharedApp, root_str: String) {
             .par_iter()
             .filter_map(|rel| {
                 let full = root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
-                if let Some((text, info)) = cache.get_if_current(rel, &full) {
+                if let Some((text, info)) = cache.get_note_if_current(rel, &full) {
                     Some(Loaded::Hit(rel.clone(), text, info))
                 } else {
                     fs::read_to_string(&full).ok().map(|text| Loaded::Miss(rel.clone(), text))
@@ -799,8 +807,9 @@ pub fn open_vault_async(app: AppHandle, shared: SharedApp, root_str: String) {
         }
         let hit_count = cached.len();
         let miss_count = fresh.len();
+        let fresh_paths: Vec<String> = fresh.iter().map(|(p, _)| p.clone()).collect();
 
-        let (completion_payload, texts_for_cache, notes_for_cache) = {
+        let (completion_payload, newly_parsed) = {
             let mut rt = shared_bg.lock();
             let launched_at = rt.launched_at;
             if let Some(vault) = rt.vault.as_mut() {
@@ -818,12 +827,17 @@ pub fn open_vault_async(app: AppHandle, shared: SharedApp, root_str: String) {
                     t1.elapsed().as_millis()
                 ));
                 let data = vault.completion_data();
-                let save_cache = miss_count > 0;
-                let t_snap = if save_cache { Some(vault.index.texts.clone()) } else { None };
-                let n_snap = if save_cache { Some(vault.index.notes.clone()) } else { None };
-                (Some(data), t_snap, n_snap)
+                let updated: Vec<(String, String, holocron_core::note_parser::NoteInfo)> = fresh_paths
+                    .iter()
+                    .filter_map(|p| {
+                        let t = vault.index.texts.get(p)?.clone();
+                        let i = vault.index.notes.get(p)?.clone();
+                        Some((p.clone(), t, i))
+                    })
+                    .collect();
+                (Some(data), updated)
             } else {
-                (None, None, None)
+                (None, Vec::new())
             }
         };
 
@@ -832,8 +846,58 @@ pub fn open_vault_async(app: AppHandle, shared: SharedApp, root_str: String) {
         }
         push_state(&app_bg, &shared_bg);
 
-        if let (Some(texts), Some(notes)) = (texts_for_cache, notes_for_cache) {
-            BinaryIndexCache::save_snapshot(&cache_dir, &root, &texts, &notes);
+        let present_set: std::collections::HashSet<String> = note_paths.into_iter().collect();
+        if !newly_parsed.is_empty() {
+            cache.update_notes_batch(&root, &newly_parsed, &present_set);
+        }
+
+        // Background 100% local PDF + Windows OCR indexing for vault attachments (zero startup impact!).
+        if !attachment_paths.is_empty() {
+            let t_media = Instant::now();
+            let mut extracted_all: HashMap<String, String> = HashMap::new();
+            let mut newly_extracted: Vec<(String, String)> = Vec::new();
+            let mut media_hits = 0usize;
+
+            for rel in &attachment_paths {
+                if !media_index::is_indexable_pdf(rel) && !media_index::is_ocr_image(rel) {
+                    continue;
+                }
+                let full = root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+                if let Some(cached_text) = cache.get_media_if_current(rel, &full) {
+                    media_hits += 1;
+                    if !cached_text.is_empty() {
+                        extracted_all.insert(rel.clone(), cached_text);
+                    }
+                } else {
+                    let text = media_index::extract_attachment_text(rel, &full).unwrap_or_default();
+                    newly_extracted.push((rel.clone(), text.clone()));
+                    if !text.is_empty() {
+                        extracted_all.insert(rel.clone(), text);
+                    }
+                }
+            }
+
+            if !newly_extracted.is_empty() {
+                let present_att: std::collections::HashSet<String> =
+                    attachment_paths.into_iter().collect();
+                cache.update_media_batch(&root, &newly_extracted, &present_att);
+            }
+
+            let media_count = extracted_all.len();
+            if media_count > 0 {
+                let mut rt = shared_bg.lock();
+                if let Some(vault) = rt.vault.as_mut() {
+                    if vault.root == root {
+                        vault.index.set_attachment_texts(extracted_all);
+                        vault.index_revision += 1;
+                        log::info(&format!(
+                            "indexed {media_count} PDFs/images ({media_hits} cached, {} newly extracted) in {}ms",
+                            newly_extracted.len(),
+                            t_media.elapsed().as_millis()
+                        ));
+                    }
+                }
+            }
         }
     });
 }

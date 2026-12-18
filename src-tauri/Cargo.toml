@@ -4,7 +4,7 @@ resolver = "2"
 
 [package]
 name = "holocron-rust"
-version = "0.1.0"
+version = "0.2.0"
 description = "Holocron — plain-files markdown notes app powered by Rust & Tauri"
 authors = ["Lawrence Scott"]
 edition = "2024"
@@ -37,6 +37,8 @@ mime_guess = "2"
 rayon = "1"
 chrono = "0.4"
 postcard = { version = "1", features = ["use-std"] }
+redb = "2"
+lopdf = "0.36"
 sha2 = "0.10"
 arboard = "3"
 base64 = "0.22"
@@ -50,6 +52,12 @@ window-vibrancy = "0.6"
 webview2-com = "0.39"
 windows-core = "0.62"
 windows = { version = "0.62", features = [
+    "Foundation",
+    "Foundation_Collections",
+    "Graphics_Imaging",
+    "Media_Ocr",
+    "Storage",
+    "Storage_Streams",
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_System_Com",

@@ -5,6 +5,7 @@
 use rayon::prelude::*;
 use crate::note_parser::NoteInfo;
 use crate::paths;
+use crate::trigram::TrigramIndex;
 use crate::vault_index::{LineMatch, SearchHit, SearchOutcome, SearchRange};
 
 #[derive(Debug, Clone)]
@@ -29,6 +30,18 @@ enum TaskFilter {
 /// Searches all indexed notes in parallel with Obsidian-style query syntax.
 pub fn run_search(
     notes: &[(String, &String, Option<&NoteInfo>)],
+    query: &str,
+    match_case: bool,
+    use_regex: bool,
+    max_lines: usize,
+) -> SearchOutcome {
+    run_search_ranked(notes, None, query, match_case, use_regex, max_lines)
+}
+
+/// Searches notes + attachments using optional trigram pre-filtering and BM25 ranking.
+pub fn run_search_ranked(
+    notes: &[(String, &String, Option<&NoteInfo>)],
+    trigram: Option<&TrigramIndex>,
     query: &str,
     match_case: bool,
     use_regex: bool,
@@ -80,8 +93,34 @@ pub fn run_search(
         };
     }
 
-    let mut hits: Vec<SearchHit> = notes
+    // When there's a single AND-branch with plain terms >= 3 chars, pre-filter via trigram index!
+    let prefilter = if branches.len() == 1 {
+        if let Some(tri) = trigram {
+            let terms: Vec<&str> = branches[0]
+                .iter()
+                .filter_map(|t| match t {
+                    Token::Term(s) | Token::Content(s) if s.len() >= 3 => Some(s.as_str()),
+                    _ => None,
+                })
+                .collect();
+            if !terms.is_empty() {
+                tri.candidate_paths(&terms)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let mut scored_hits: Vec<(f64, SearchHit)> = notes
         .par_iter()
+        .filter(|(path, _, _)| match &prefilter {
+            Some(set) => set.contains(path.as_str()),
+            None => true,
+        })
         .filter_map(|(path, text, info)| {
             let mut highlight_terms: Vec<String> = Vec::new();
             let mut matched_branch = false;
@@ -117,7 +156,6 @@ pub fn run_search(
                     }
                 }
             } else if let Some(note_info) = info {
-                // Filter-only query (e.g. `task-todo:` or `tag:foo`)
                 for branch in &branches {
                     for tok in branch {
                         if let Token::Task(kind, _) = tok {
@@ -145,22 +183,33 @@ pub fn run_search(
                 }
             }
 
-            Some(SearchHit {
-                path: path.clone(),
-                title,
-                match_count: match_count.max(usize::from(title_matches)),
-                lines: line_matches,
-                title_matches,
-            })
+            let count = match_count.max(usize::from(title_matches));
+            let bm25 = match trigram {
+                Some(tri) => tri.bm25_score(TrigramIndex::doc_len_for_text(text), count, 1),
+                None => count as f64,
+            };
+            let score = bm25 + if title_matches { 10.0 } else { 0.0 };
+
+            Some((
+                score,
+                SearchHit {
+                    path: path.clone(),
+                    title,
+                    match_count: count,
+                    lines: line_matches,
+                    title_matches,
+                },
+            ))
         })
         .collect();
 
-    hits.sort_by(|a, b| {
-        b.title_matches
-            .cmp(&a.title_matches)
-            .then_with(|| b.match_count.cmp(&a.match_count))
+    scored_hits.sort_by(|(sa, a), (sb, b)| {
+        sb.partial_cmp(sa)
+            .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| paths::natural_cmp(&a.title, &b.title))
     });
+
+    let mut hits: Vec<SearchHit> = scored_hits.into_iter().map(|(_, h)| h).collect();
 
     let total_matches: usize = hits.iter().map(|h| h.match_count.max(1)).sum();
     let truncated = hits.len() > 200;

@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::note_parser::{self, NoteInfo, Task};
 use crate::paths;
+use crate::trigram::TrigramIndex;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -97,6 +98,10 @@ pub struct SearchOutcome {
 pub struct VaultIndex {
     pub notes: HashMap<String, NoteInfo>,
     pub texts: HashMap<String, String>,
+    /// Extracted searchable text from vault PDFs and OCR'd images (attachment path -> text).
+    pub attachment_texts: HashMap<String, String>,
+    /// Fast trigram inverted index + BM25 doc length stats across notes and attachments.
+    pub trigram: TrigramIndex,
     /// Lowercase stem / path without ext → list of matching vault paths.
     by_stem: HashMap<String, Vec<String>>,
     by_path_lower: HashMap<String, String>,
@@ -121,6 +126,7 @@ impl VaultIndex {
             self.notes.insert(path, info);
         }
         self.rebuild_resolver(all_paths);
+        self.rebuild_trigram();
         self.revision += 1;
     }
 
@@ -129,6 +135,7 @@ impl VaultIndex {
         self.texts.insert(path.to_string(), text);
         self.notes.insert(path.to_string(), info);
         self.rebuild_resolver(all_paths);
+        self.rebuild_trigram();
         self.revision += 1;
     }
 
@@ -136,7 +143,23 @@ impl VaultIndex {
         self.texts.remove(path);
         self.notes.remove(path);
         self.rebuild_resolver(all_paths);
+        self.rebuild_trigram();
         self.revision += 1;
+    }
+
+    pub fn set_attachment_texts(&mut self, extracted: HashMap<String, String>) {
+        self.attachment_texts = extracted;
+        self.rebuild_trigram();
+        self.revision += 1;
+    }
+
+    pub fn rebuild_trigram(&mut self) {
+        let iter = self
+            .texts
+            .iter()
+            .chain(self.attachment_texts.iter())
+            .map(|(p, t)| (p.as_str(), t.as_str()));
+        self.trigram = TrigramIndex::build(iter);
     }
 
     fn rebuild_resolver(&mut self, all_paths: &[String]) {
@@ -310,6 +333,7 @@ impl VaultIndex {
             self.notes.insert(path, info);
         }
         self.rebuild_resolver(all_paths);
+        self.rebuild_trigram();
         self.revision += 1;
     }
 
@@ -389,14 +413,16 @@ impl VaultIndex {
         list
     }
 
-    /// Parallel full-text search across every indexed note using Obsidian-style query syntax.
+    /// Parallel full-text search across notes + extracted PDF/OCR attachment text,
+    /// using trigram pre-filtering and BM25 relevance ranking.
     pub fn search(&self, query: &str, match_case: bool, use_regex: bool, max_lines: usize) -> SearchOutcome {
         let slice: Vec<(String, &String, Option<&NoteInfo>)> = self
             .texts
             .iter()
             .map(|(p, t)| (p.clone(), t, self.notes.get(p)))
+            .chain(self.attachment_texts.iter().map(|(p, t)| (p.clone(), t, None)))
             .collect();
-        crate::vault_search::run_search(&slice, query, match_case, use_regex, max_lines)
+        crate::vault_search::run_search_ranked(&slice, Some(&self.trigram), query, match_case, use_regex, max_lines)
     }
 }
 

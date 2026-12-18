@@ -11,6 +11,7 @@ mod ipc;
 mod jump_list;
 mod launch_args;
 mod log;
+mod media_index;
 mod page_title;
 mod settings;
 mod snippets;
@@ -243,15 +244,18 @@ pub fn run() {
                 commands::refresh_jump_list_async(&shared_bg);
             });
 
-            // Reopen last vault asynchronously (never blocks window creation!).
-            let last_vault = {
+            // Reopen last vault asynchronously (or HOLOCRON_OPEN_VAULT for isolated smoke/screenshot runs).
+            let launch_vault = std::env::var("HOLOCRON_OPEN_VAULT")
+                .ok()
+                .filter(|s| !s.trim().is_empty());
+            let last_vault = launch_vault.or_else(|| {
                 let rt = shared_for_setup.lock();
                 if rt.settings.reopen_last_vault {
                     rt.recent_vaults.first().cloned()
                 } else {
                     None
                 }
-            };
+            });
             if let Some(root) = last_vault {
                 open_vault_async(app.handle().clone(), shared_for_setup.clone(), root);
             }
