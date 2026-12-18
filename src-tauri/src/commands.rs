@@ -13,21 +13,24 @@ use tauri_plugin_opener::OpenerExt;
 
 use holocron_core::attachments;
 use holocron_core::daily_notes;
+use holocron_core::layout::{Layout, MAIN_PANE};
 use holocron_core::mentions;
 use holocron_core::paths;
 use holocron_core::properties::{self, PropertyEditValue};
 use holocron_core::quick_open::{quick_open_search, QuickOpenInput};
+use holocron_core::sync_conflicts;
 use holocron_core::tag_tree;
 use holocron_core::vault_scan::scan_vault;
 use holocron_core::vault_search;
 
 use crate::assets;
 use crate::fonts;
+use crate::ipc::Workspace;
 use crate::page_title;
 use crate::snippets;
 use crate::vault::{
-    emit_editor_call, file_stat_ms, now_ms, open_note, open_vault_async, push_state, push_tree,
-    write_atomic, OpenDoc, SharedApp, Tab,
+    emit_editor_call, emit_editor_call_pane, file_stat_ms, now_ms, open_note, open_vault_async,
+    push_state, push_tree, write_atomic, OpenDoc, SharedApp, Tab,
 };
 
 #[tauri::command]
@@ -1368,8 +1371,10 @@ pub async fn holocron_command(
                             OpenDoc {
                                 path: path.to_string(),
                                 text: text.clone(),
+                                disk_base: text.clone(),
                                 is_dirty: false,
                                 last_saved: Some(now_ms()),
+                                conflict: None,
                             },
                         );
                         let all = v.all_notes.clone();
@@ -1926,8 +1931,460 @@ pub async fn holocron_command(
             Ok(Value::Null)
         }
 
+        // ---- Split Panes (UI-40, UI-47), Stacked Tabs (UI-48), Workspaces (UI-49) ----
+        "openInSplit" | "openLinkInSplit" => {
+            let raw = args.first().and_then(|v| v.as_str()).unwrap_or("");
+            let dir = if args.get(1).and_then(|v| v.as_str()) == Some("column") { "column" } else { "row" };
+            let resolved_path = if name == "openLinkInSplit" {
+                shared.lock().vault.as_ref().and_then(|v| v.index.resolve_link(raw))
+            } else {
+                Some(raw.to_string())
+            };
+            if let Some(path) = resolved_path {
+                split_and_show(&app, &shared, MAIN_PANE, dir, Some(path), false, None, None);
+            }
+            Ok(Value::Null)
+        }
+        "splitActiveNote" => {
+            let dir = if args.first().and_then(|v| v.as_str()) == Some("column") { "column" } else { "row" };
+            let active = shared.lock().vault.as_ref().and_then(|v| v.active_path().map(|s| s.to_string()));
+            split_and_show(&app, &shared, MAIN_PANE, dir, active, false, None, None);
+            Ok(Value::Null)
+        }
+        "openReadingViewBeside" => {
+            let active = shared.lock().vault.as_ref().and_then(|v| v.active_path().map(|s| s.to_string()));
+            split_and_show(&app, &shared, MAIN_PANE, "row", active, false, Some(true), Some("reading".into()));
+            Ok(Value::Null)
+        }
+        "splitPane" => {
+            let target = args.first().and_then(|v| v.as_str()).unwrap_or(MAIN_PANE);
+            let dir = if args.get(1).and_then(|v| v.as_str()) == Some("column") { "column" } else { "row" };
+            let path = args.get(2).and_then(|v| v.as_str()).map(|s| s.to_string());
+            let before = args.get(3).and_then(|v| v.as_bool()).unwrap_or(false);
+            split_and_show(&app, &shared, target, dir, path, before, None, None);
+            Ok(Value::Null)
+        }
+        "showInPane" => {
+            if let (Some(id), Some(path)) = (
+                args.first().and_then(|v| v.as_str()),
+                args.get(1).and_then(|v| v.as_str()),
+            ) {
+                if id == MAIN_PANE {
+                    open_note(&app, &shared, path, false);
+                } else {
+                    let doc_text = {
+                        let mut rt = shared.lock();
+                        if let Some(v) = rt.vault.as_mut() {
+                            v.layout.set_pane_path(id, Some(path.to_string()));
+                            let key = format!("layout:{}", v.root.to_string_lossy());
+                            let layout = v.layout.clone();
+                            let text = ensure_doc_loaded(v, path);
+                            rt.store.set(key, &layout);
+                            text
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(text) = doc_text {
+                        emit_editor_call_pane(&app, Some(id.to_string()), "setDocument", vec![json!(text), json!(path)]);
+                    }
+                    push_state(&app, &shared);
+                }
+            }
+            Ok(Value::Null)
+        }
+        "closePane" => {
+            let id = args.first().and_then(|v| v.as_str()).map(|s| s.to_string());
+            {
+                let mut rt = shared.lock();
+                if let Some(v) = rt.vault.as_mut() {
+                    let target = id.unwrap_or_else(|| v.layout.focused.clone());
+                    if v.layout.remove_pane(&target) {
+                        let key = format!("layout:{}", v.root.to_string_lossy());
+                        let layout = v.layout.clone();
+                        rt.store.set(key, &layout);
+                    }
+                }
+            }
+            push_state(&app, &shared);
+            Ok(Value::Null)
+        }
+        "closeSplit" => {
+            {
+                let mut rt = shared.lock();
+                if let Some(v) = rt.vault.as_mut() {
+                    v.layout = Layout::single_pane();
+                    let key = format!("layout:{}", v.root.to_string_lossy());
+                    let layout = v.layout.clone();
+                    rt.store.set(key, &layout);
+                }
+            }
+            push_state(&app, &shared);
+            Ok(Value::Null)
+        }
+        "splitToTab" => {
+            let id = args.first().and_then(|v| v.as_str()).map(|s| s.to_string());
+            let path = {
+                let mut rt = shared.lock();
+                let mut layout_save: Option<(String, Layout)> = None;
+                let found = rt.vault.as_mut().and_then(|v| {
+                    let target = id.unwrap_or_else(|| v.layout.focused.clone());
+                    let found = v
+                        .layout
+                        .leaves()
+                        .into_iter()
+                        .find(|(pid, _, _, _)| pid == &target)
+                        .and_then(|(_, p, _, _)| p);
+                    if v.layout.remove_pane(&target) {
+                        layout_save = Some((format!("layout:{}", v.root.to_string_lossy()), v.layout.clone()));
+                    }
+                    found
+                });
+                if let Some((key, layout)) = layout_save {
+                    rt.store.set(key, &layout);
+                }
+                found
+            };
+            if let Some(p) = path {
+                open_note(&app, &shared, &p, true);
+            } else {
+                push_state(&app, &shared);
+            }
+            Ok(Value::Null)
+        }
+        "focusPane" => {
+            if let Some(id) = args.first().and_then(|v| v.as_str()) {
+                if let Some(v) = shared.lock().vault.as_mut() {
+                    if v.layout.has_pane(id) {
+                        v.layout.focused = id.to_string();
+                    }
+                }
+                push_state(&app, &shared);
+            }
+            Ok(Value::Null)
+        }
+        "focusNextPane" => {
+            let delta = args.first().and_then(|v| v.as_i64()).unwrap_or(1);
+            if let Some(v) = shared.lock().vault.as_mut() {
+                let leaves = v.layout.leaves();
+                if leaves.len() > 1 {
+                    let cur = leaves.iter().position(|(id, _, _, _)| id == &v.layout.focused).unwrap_or(0);
+                    let next = ((cur as isize + if delta < 0 { -1 } else { 1 }).rem_euclid(leaves.len() as isize)) as usize;
+                    v.layout.focused = leaves[next].0.clone();
+                }
+            }
+            push_state(&app, &shared);
+            Ok(Value::Null)
+        }
+        "setPaneRatios" => {
+            if let (Some(split_id), Some(ratios)) = (
+                args.first().and_then(|v| v.as_str()),
+                args.get(1).and_then(|v| serde_json::from_value::<Vec<f64>>(v.clone()).ok()),
+            ) {
+                let mut rt = shared.lock();
+                if let Some(v) = rt.vault.as_mut() {
+                    if v.layout.set_ratios(split_id, ratios) {
+                        let key = format!("layout:{}", v.root.to_string_lossy());
+                        let layout = v.layout.clone();
+                        rt.store.set(key, &layout);
+                    }
+                }
+            }
+            push_state(&app, &shared);
+            Ok(Value::Null)
+        }
+        "setPaneLinked" => {
+            if let (Some(id), Some(linked)) = (
+                args.first().and_then(|v| v.as_str()),
+                args.get(1).and_then(|v| v.as_bool()),
+            ) {
+                let mut rt = shared.lock();
+                if let Some(v) = rt.vault.as_mut() {
+                    v.layout.set_pane_linked(id, linked);
+                    let key = format!("layout:{}", v.root.to_string_lossy());
+                    let layout = v.layout.clone();
+                    rt.store.set(key, &layout);
+                }
+            }
+            push_state(&app, &shared);
+            Ok(Value::Null)
+        }
+        "setPaneMode" => {
+            if let Some(id) = args.first().and_then(|v| v.as_str()) {
+                let mode = args.get(1).and_then(|v| v.as_str()).map(|s| s.to_string());
+                let mut rt = shared.lock();
+                if let Some(v) = rt.vault.as_mut() {
+                    v.layout.set_pane_mode(id, mode);
+                    let key = format!("layout:{}", v.root.to_string_lossy());
+                    let layout = v.layout.clone();
+                    rt.store.set(key, &layout);
+                }
+            }
+            push_state(&app, &shared);
+            Ok(Value::Null)
+        }
+        "setStackTabs" => {
+            let on = args.first().and_then(|v| v.as_bool()).unwrap_or(false);
+            {
+                let mut rt = shared.lock();
+                if let Some(v) = rt.vault.as_mut() {
+                    v.stack_tabs = on;
+                    let key = format!("stackTabs:{}", v.root.to_string_lossy());
+                    rt.store.set(key, &on);
+                }
+            }
+            push_state(&app, &shared);
+            Ok(Value::Null)
+        }
+        "saveWorkspace" => {
+            if let Some(ws_name) = args.first().and_then(|v| v.as_str()) {
+                let ui = args.get(1).cloned().filter(|v| !v.is_null());
+                let clean = ws_name.trim();
+                if !clean.is_empty() {
+                    let mut rt = shared.lock();
+                    if let Some(v) = rt.vault.as_mut() {
+                        let tab_paths: Vec<String> = v.tabs.iter().filter_map(|t| t.path.clone()).collect();
+                        let pinned = v.tabs.iter().filter(|t| t.pinned && t.path.is_some()).count();
+                        let active = v
+                            .active_tab_id
+                            .as_deref()
+                            .and_then(|id| v.tabs.iter().filter(|t| t.path.is_some()).position(|t| t.id == id))
+                            .unwrap_or(0);
+                        let ws = Workspace {
+                            layout: v.layout.clone(),
+                            tabs: tab_paths,
+                            pinned,
+                            active,
+                            ui,
+                        };
+                        v.workspaces.insert(clean.to_string(), ws);
+                        v.last_workspace = Some(clean.to_string());
+                        let root_key = v.root.to_string_lossy().to_string();
+                        let all_ws = v.workspaces.clone();
+                        v.show_toast(format!("Saved workspace “{clean}”"), false);
+                        rt.store.set(format!("workspaces:{root_key}"), &all_ws);
+                        rt.store.set(format!("lastWorkspace:{root_key}"), &clean.to_string());
+                    }
+                }
+                push_state(&app, &shared);
+            }
+            Ok(Value::Null)
+        }
+        "loadWorkspace" | "loadLastWorkspace" => {
+            let requested = args.first().and_then(|v| v.as_str()).map(|s| s.to_string());
+            let (ui_out, active_payload) = {
+                let mut rt = shared.lock();
+                if let Some(v) = rt.vault.as_mut() {
+                    let ws_name = requested.or_else(|| v.last_workspace.clone());
+                    if let Some(name_str) = ws_name {
+                        if let Some(ws) = v.workspaces.get(&name_str).cloned() {
+                            v.layout = ws.layout.clone();
+                            v.tabs = ws
+                                .tabs
+                                .iter()
+                                .enumerate()
+                                .map(|(i, p)| Tab {
+                                    id: uuid::Uuid::new_v4().to_string(),
+                                    path: Some(p.clone()),
+                                    pinned: i < ws.pinned,
+                                    back: Vec::new(),
+                                    forward: Vec::new(),
+                                })
+                                .collect();
+                            v.active_tab_id = v.tabs.get(ws.active).or_else(|| v.tabs.first()).map(|t| t.id.clone());
+                            v.last_workspace = Some(name_str.clone());
+                            let root_key = v.root.to_string_lossy().to_string();
+                            let layout = v.layout.clone();
+                            let payload = active_note_payload(v);
+                            v.show_toast(format!("Loaded workspace “{name_str}”"), false);
+                            rt.store.set(format!("layout:{root_key}"), &layout);
+                            rt.store.set(format!("lastWorkspace:{root_key}"), &name_str);
+                            (ws.ui, payload)
+                        } else {
+                            (None, None)
+                        }
+                    } else {
+                        (None, None)
+                    }
+                } else {
+                    (None, None)
+                }
+            };
+            sync_editor_to_payload(&app, active_payload);
+            push_state(&app, &shared);
+            Ok(ui_out.unwrap_or(Value::Null))
+        }
+        "deleteWorkspace" => {
+            if let Some(ws_name) = args.first().and_then(|v| v.as_str()) {
+                let mut rt = shared.lock();
+                if let Some(v) = rt.vault.as_mut() {
+                    if v.workspaces.remove(ws_name).is_some() {
+                        if v.last_workspace.as_deref() == Some(ws_name) {
+                            v.last_workspace = None;
+                        }
+                        let root_key = v.root.to_string_lossy().to_string();
+                        let all_ws = v.workspaces.clone();
+                        rt.store.set(format!("workspaces:{root_key}"), &all_ws);
+                    }
+                }
+                push_state(&app, &shared);
+            }
+            Ok(Value::Null)
+        }
+
+        // ---- External Conflict & Sync Conflict Resolution (UI-41) ----
+        "resolveConflict" => {
+            let choice = args.first().and_then(|v| v.as_str()).unwrap_or("mine");
+            let refreshed = {
+                let mut rt = shared.lock();
+                let keep_history = rt.settings.keep_history;
+                rt.vault.as_mut().and_then(|v| {
+                    let path = v.active_path()?.to_string();
+                    let doc = v.documents.get_mut(&path)?;
+                    let conflict = doc.conflict.take()?;
+                    let final_text = match choice {
+                        "disk" => conflict.disk_text,
+                        "merge" => conflict.merged_text.unwrap_or_else(|| doc.text.clone()),
+                        "both" => format!("{}\n\n---\n\n{}", doc.text.trim_end(), conflict.disk_text),
+                        _ => doc.text.clone(),
+                    };
+                    let abs = v.root.join(path.replace('/', std::path::MAIN_SEPARATOR_STR));
+                    let _ = write_atomic(&abs, &final_text);
+                    if keep_history {
+                        v.history.record(&path, &final_text);
+                    }
+                    doc.text = final_text.clone();
+                    doc.disk_base = final_text.clone();
+                    doc.is_dirty = false;
+                    doc.last_saved = Some(now_ms());
+                    let all = v.all_notes.clone();
+                    v.index.update_note(&path, final_text.clone(), &all);
+                    v.index_revision += 1;
+                    Some((path, final_text))
+                })
+            };
+            if let Some((p, t)) = refreshed {
+                emit_editor_call(&app, "setDocument", vec![json!(t), json!(p)]);
+            }
+            push_state(&app, &shared);
+            Ok(Value::Null)
+        }
+        "restoreMissing" => {
+            if let Some(path) = args.first().and_then(|v| v.as_str()) {
+                let mut rt = shared.lock();
+                let with_times = matches!(rt.settings.file_sort.as_str(), "modified" | "created");
+                if let Some(v) = rt.vault.as_mut() {
+                    if let Some(doc) = v.documents.get_mut(path) {
+                        let abs = v.root.join(path.replace('/', std::path::MAIN_SEPARATOR_STR));
+                        if write_atomic(&abs, &doc.text).is_ok() {
+                            doc.disk_base = doc.text.clone();
+                            doc.is_dirty = false;
+                            doc.last_saved = Some(now_ms());
+                            let scan = scan_vault(&v.root, with_times);
+                            v.tree = scan.tree;
+                            v.all_notes = scan.notes;
+                            v.tree_revision += 1;
+                        }
+                    }
+                }
+                push_tree(&app, &shared);
+                push_state(&app, &shared);
+            }
+            Ok(Value::Null)
+        }
+        "discardMissing" => {
+            if let Some(path) = args.first().and_then(|v| v.as_str()) {
+                let next_doc = {
+                    let mut rt = shared.lock();
+                    rt.vault.as_mut().and_then(|v| {
+                        v.documents.remove(path);
+                        v.tabs.retain(|t| t.path.as_deref() != Some(path));
+                        if !v.tabs.iter().any(|t| Some(t.id.as_str()) == v.active_tab_id.as_deref()) {
+                            v.active_tab_id = v.tabs.first().map(|t| t.id.clone());
+                        }
+                        active_note_payload(v)
+                    })
+                };
+                sync_editor_to_payload(&app, next_doc);
+                push_state(&app, &shared);
+            }
+            Ok(Value::Null)
+        }
+        "syncConflictTexts" => {
+            let copy = args.first().and_then(|v| v.as_str()).unwrap_or("");
+            let res = {
+                let rt = shared.lock();
+                rt.vault.as_ref().and_then(|v| {
+                    let list = sync_conflicts::find_sync_conflicts(&v.all_notes, v.hostname.as_deref());
+                    let sc = list.into_iter().find(|c| c.copy == copy)?;
+                    let orig_text = fs::read_to_string(v.abs(&sc.original)).ok()?;
+                    let copy_text = fs::read_to_string(v.abs(&sc.copy)).ok()?;
+                    Some(json!({ "original": orig_text, "copy": copy_text }))
+                })
+            };
+            Ok(res.unwrap_or(Value::Null))
+        }
+        "resolveSyncConflict" => {
+            let copy = args.first().and_then(|v| v.as_str()).unwrap_or("");
+            let choice = args.get(1).and_then(|v| v.as_str()).unwrap_or("original");
+            {
+                let mut rt = shared.lock();
+                let keep_history = rt.settings.keep_history;
+                let with_times = matches!(rt.settings.file_sort.as_str(), "modified" | "created");
+                if let Some(v) = rt.vault.as_mut() {
+                    let list = sync_conflicts::find_sync_conflicts(&v.all_notes, v.hostname.as_deref());
+                    if let Some(sc) = list.into_iter().find(|c| c.copy == copy) {
+                        if choice == "keepBoth" {
+                            v.ignored_conflicts.push(sc.copy.clone());
+                            let key = format!("ignoredConflicts:{}", v.root.to_string_lossy());
+                            let list_ig = v.ignored_conflicts.clone();
+                            rt.store.set(key, &list_ig);
+                        } else {
+                            if choice == "copy" || choice == "combine" {
+                                if let (Ok(orig_t), Ok(copy_t)) = (
+                                    fs::read_to_string(v.abs(&sc.original)),
+                                    fs::read_to_string(v.abs(&sc.copy)),
+                                ) {
+                                    let final_t = if choice == "copy" {
+                                        copy_t
+                                    } else {
+                                        format!("{}\n\n---\n\n{}", orig_t.trim_end(), copy_t)
+                                    };
+                                    if write_atomic(&v.abs(&sc.original), &final_t).is_ok() {
+                                        if keep_history {
+                                            v.history.record(&sc.original, &final_t);
+                                        }
+                                        if let Some(doc) = v.documents.get_mut(&sc.original) {
+                                            doc.text = final_t.clone();
+                                            doc.disk_base = final_t.clone();
+                                            doc.is_dirty = false;
+                                        }
+                                        let all = v.all_notes.clone();
+                                        v.index.update_note(&sc.original, final_t, &all);
+                                    }
+                                }
+                            }
+                            let _ = trash::delete(v.abs(&sc.copy));
+                            v.documents.remove(&sc.copy);
+                            v.tabs.retain(|t| t.path.as_deref() != Some(sc.copy.as_str()));
+                            let scan = scan_vault(&v.root, with_times);
+                            v.tree = scan.tree;
+                            v.all_notes = scan.notes;
+                            v.tree_revision += 1;
+                            let all = v.all_notes.clone();
+                            v.index.remove_note(&sc.copy, &all);
+                            v.index_revision += 1;
+                        }
+                    }
+                }
+            }
+            push_tree(&app, &shared);
+            push_state(&app, &shared);
+            Ok(Value::Null)
+        }
+
         // ---- Misc no-op / stubbed commands ----
-        "focusPane" | "checkForUpdates" | "reload" | "cursor" => {
+        "checkForUpdates" | "reload" | "cursor" => {
             if name == "reload" {
                 let root = shared.lock().vault.as_ref().map(|v| v.root.to_string_lossy().to_string());
                 if let Some(r) = root {
@@ -1954,8 +2411,33 @@ pub fn holocron_editor_message(
         return Ok(());
     };
 
+    let pane = message
+        .get("pane")
+        .and_then(|v| v.as_str())
+        .filter(|p| !p.is_empty() && *p != MAIN_PANE)
+        .map(|s| s.to_string());
+
     match msg_type {
         "ready" => {
+            if let Some(pane_id) = pane {
+                let doc_to_load = {
+                    let mut rt = shared.lock();
+                    rt.vault.as_mut().and_then(|v| {
+                        let target_path = if let Some(tab_id) = pane_id.strip_prefix("tab:") {
+                            v.tabs.iter().find(|t| t.id == tab_id).and_then(|t| t.path.clone())
+                        } else {
+                            v.layout.leaves().into_iter().find(|(id, _, _, _)| id == &pane_id).and_then(|(_, p, _, _)| p)
+                        }?;
+                        let text = ensure_doc_loaded(v, &target_path)?;
+                        Some((target_path, text, v.completion_data()))
+                    })
+                };
+                if let Some((path, text, data)) = doc_to_load {
+                    emit_editor_call_pane(&app, Some(pane_id.clone()), "setDocument", vec![json!(text), json!(path)]);
+                    emit_editor_call_pane(&app, Some(pane_id), "setVaultData", vec![data]);
+                }
+                return Ok(());
+            }
             let (pending, completion) = {
                 let mut rt = shared.lock();
                 let ready_ms = rt.launched_at.elapsed().as_millis();
@@ -2002,8 +2484,10 @@ pub fn holocron_editor_message(
                         OpenDoc {
                             path: id.to_string(),
                             text: text.to_string(),
+                            disk_base: if saved { text.to_string() } else { String::new() },
                             is_dirty: !saved,
                             last_saved: if saved { Some(now_ms()) } else { None },
+                            conflict: None,
                         },
                     );
                     let all_paths = v.all_notes.clone();
@@ -2405,5 +2889,63 @@ fn rename_vault_attachment(
         Some(to_rel)
     } else {
         None
+    }
+}
+
+fn ensure_doc_loaded(v: &mut crate::vault::Vault, rel_path: &str) -> Option<String> {
+    if !paths::is_note(rel_path) {
+        return None;
+    }
+    if let Some(doc) = v.documents.get(rel_path) {
+        return Some(doc.text.clone());
+    }
+    let abs = v.abs(rel_path);
+    let disk = fs::read_to_string(&abs).ok()?;
+    v.documents.insert(
+        rel_path.to_string(),
+        OpenDoc {
+            path: rel_path.to_string(),
+            text: disk.clone(),
+            disk_base: disk.clone(),
+            is_dirty: false,
+            last_saved: file_stat_ms(&abs).1,
+            conflict: None,
+        },
+    );
+    Some(disk)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn split_and_show(
+    app: &AppHandle,
+    shared: &SharedApp,
+    target: &str,
+    direction: &str,
+    path: Option<String>,
+    before: bool,
+    linked: Option<bool>,
+    mode: Option<String>,
+) {
+    let new_id = format!("pane-{}", &uuid::Uuid::new_v4().to_string()[..8]);
+    let split_ok = {
+        let mut rt = shared.lock();
+        if let Some(v) = rt.vault.as_mut() {
+            if let Some(ref p) = path {
+                let _ = ensure_doc_loaded(v, p);
+            }
+            if v.layout.split_pane(target, direction, new_id.clone(), path.clone(), before, linked, mode) {
+                let key = format!("layout:{}", v.root.to_string_lossy());
+                let layout = v.layout.clone();
+                rt.store.set(key, &layout);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    };
+    if split_ok {
+        push_state(app, shared);
     }
 }

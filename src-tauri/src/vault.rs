@@ -14,17 +14,20 @@ use serde_json::json;
 use tauri::{AppHandle, Emitter};
 use uuid::Uuid;
 
+use holocron_core::layout::{Layout, MAIN_PANE};
 use holocron_core::link_rewriter;
+use holocron_core::merge;
 use holocron_core::paths;
+use holocron_core::sync_conflicts;
 use holocron_core::vault_index::VaultIndex;
 use holocron_core::vault_scan::{scan_vault, TreeNode};
 
 use crate::history::NoteHistory;
 use crate::index_cache::BinaryIndexCache;
 use crate::ipc::{
-    AppState, DocView, EditorCall, Layout, NoteDetails, PropertySummary, QuickCaptureView,
-    RecentVault, SnippetView, SpellingView, TabView, ToastView, UpdateView, VaultView,
-    CH_EDITOR_CALL, CH_STATE, CH_TREE,
+    AppState, ConflictView, DocView, EditorCall, NoteDetails, PaneInfo, PropertySummary,
+    QuickCaptureView, RecentVault, SnippetView, SpellingView, TabView, ToastView, UpdateView,
+    VaultView, Workspace, CH_EDITOR_CALL, CH_STATE, CH_TREE,
 };
 use crate::settings::Settings;
 use crate::snippets;
@@ -42,11 +45,19 @@ pub struct Tab {
 }
 
 #[derive(Debug, Clone)]
+pub struct DocConflict {
+    pub disk_text: String,
+    pub merged_text: Option<String>,
+}
+
+#[derive(Debug, Clone)]
 pub struct OpenDoc {
     pub path: String,
     pub text: String,
+    pub disk_base: String,
     pub is_dirty: bool,
     pub last_saved: Option<u64>,
+    pub conflict: Option<DocConflict>,
 }
 
 pub struct Vault {
@@ -63,6 +74,12 @@ pub struct Vault {
     pub recent_notes: Vec<String>,
     pub bookmarks: Vec<String>,
     pub expanded_tags: Vec<String>,
+    pub layout: Layout,
+    pub stack_tabs: bool,
+    pub workspaces: HashMap<String, Workspace>,
+    pub last_workspace: Option<String>,
+    pub ignored_conflicts: Vec<String>,
+    pub hostname: Option<String>,
     pub selection: Option<String>,
     pub renaming: Option<String>,
     pub pending_deletion: Option<Vec<String>>,
@@ -91,6 +108,22 @@ impl Vault {
         let expanded_tags = store
             .get::<Vec<String>>(&format!("expandedTags:{key_prefix}"))
             .unwrap_or_default();
+        let layout = store
+            .get::<Layout>(&format!("layout:{key_prefix}"))
+            .unwrap_or_else(Layout::single_pane);
+        let stack_tabs = store
+            .get::<bool>(&format!("stackTabs:{key_prefix}"))
+            .unwrap_or(false);
+        let workspaces = store
+            .get::<HashMap<String, Workspace>>(&format!("workspaces:{key_prefix}"))
+            .unwrap_or_default();
+        let last_workspace = store.get::<String>(&format!("lastWorkspace:{key_prefix}"));
+        let ignored_conflicts = store
+            .get::<Vec<String>>(&format!("ignoredConflicts:{key_prefix}"))
+            .unwrap_or_default();
+        let hostname = std::env::var("COMPUTERNAME")
+            .or_else(|_| std::env::var("HOSTNAME"))
+            .ok();
         let history = NoteHistory::new(&data_dir.join("history"), &root);
         let snippets = snippets::load_snippets(&root, store);
 
@@ -108,6 +141,12 @@ impl Vault {
             recent_notes,
             bookmarks,
             expanded_tags,
+            layout,
+            stack_tabs,
+            workspaces,
+            last_workspace,
+            ignored_conflicts,
+            hostname,
             selection: None,
             renaming: None,
             pending_deletion: None,
@@ -200,7 +239,7 @@ impl Vault {
                     title: paths::stem(&d.path).to_string(),
                     is_dirty: d.is_dirty,
                     save_error: None,
-                    has_conflict: false,
+                    has_conflict: d.conflict.is_some(),
                     is_missing: !abs.exists(),
                     last_saved: d.last_saved,
                     last_sync_event: None,
@@ -208,6 +247,72 @@ impl Vault {
                     modified,
                 }
             });
+
+        let conflict = active_path
+            .and_then(|p| self.documents.get(p))
+            .and_then(|d| {
+                let c = d.conflict.as_ref()?;
+                Some(ConflictView {
+                    path: d.path.clone(),
+                    file_name: paths::basename(&d.path).to_string(),
+                    mine: d.text.clone(),
+                    theirs: c.disk_text.clone(),
+                    can_merge: c.merged_text.is_some(),
+                })
+            });
+
+        let mut panes = HashMap::new();
+        for (pid, ppath, _, _) in self.layout.leaves() {
+            if pid == MAIN_PANE {
+                continue;
+            }
+            let (title, kind, is_dirty, has_warning, revision) = match ppath.as_deref() {
+                Some(p) if paths::is_canvas(p) => (
+                    paths::stem(p).to_string(),
+                    "canvas".to_string(),
+                    false,
+                    false,
+                    self.canvas_revision,
+                ),
+                Some(p) if paths::is_base(p) => (
+                    paths::stem(p).to_string(),
+                    "base".to_string(),
+                    false,
+                    false,
+                    self.base_revision,
+                ),
+                Some(p) => {
+                    let d = self.documents.get(p);
+                    (
+                        paths::stem(p).to_string(),
+                        "note".to_string(),
+                        d.is_some_and(|doc| doc.is_dirty),
+                        d.is_some_and(|doc| doc.conflict.is_some()),
+                        self.index_revision,
+                    )
+                }
+                None => ("Empty".to_string(), "empty".to_string(), false, false, 0),
+            };
+            panes.insert(
+                pid,
+                PaneInfo {
+                    path: ppath,
+                    title,
+                    is_dirty,
+                    has_warning,
+                    kind,
+                    revision,
+                },
+            );
+        }
+
+        let mut workspace_names: Vec<String> = self.workspaces.keys().cloned().collect();
+        workspace_names.sort_by(|a, b| paths::natural_cmp(a, b));
+
+        let sync_conflicts = sync_conflicts::find_sync_conflicts(&self.all_notes, self.hostname.as_deref())
+            .into_iter()
+            .filter(|sc| !self.ignored_conflicts.iter().any(|ig| ig == &sc.copy))
+            .collect();
 
         let canvas = active_path.filter(|p| paths::is_canvas(p)).map(|p| {
             json!({
@@ -260,17 +365,17 @@ impl Vault {
             attachment_confirm: None,
             recent_notes: self.recent_notes.clone(),
             bookmarks: self.bookmarks.clone(),
-            layout: Layout::single_pane(),
-            panes: HashMap::new(),
-            stack_tabs: false,
-            workspaces: Vec::new(),
-            last_workspace: None,
-            sync_conflicts: Vec::new(),
+            layout: self.layout.clone(),
+            panes,
+            stack_tabs: self.stack_tabs,
+            workspaces: workspace_names,
+            last_workspace: self.last_workspace.clone(),
+            sync_conflicts,
             toast: self.toast.clone(),
             doc,
             canvas,
             base,
-            conflict: None,
+            conflict,
             templates,
             is_indexing: self.is_indexing,
             properties: self.property_summary(),
@@ -375,6 +480,7 @@ impl Vault {
                     }
                     if let Some(doc) = self.documents.get_mut(&note_path) {
                         doc.text = rewritten.clone();
+                        doc.disk_base = rewritten.clone();
                         doc.is_dirty = false;
                         doc.last_saved = Some(now_ms());
                     }
@@ -506,6 +612,7 @@ impl AppRuntime {
                     if keep_history {
                         vault.history.record(&doc.path, &doc.text);
                     }
+                    doc.disk_base = doc.text.clone();
                     doc.is_dirty = false;
                     doc.last_saved = Some(now_ms());
                 }
@@ -530,12 +637,21 @@ pub fn push_tree(app: &AppHandle, shared: &SharedApp) {
 }
 
 pub fn emit_editor_call(app: &AppHandle, method: &str, args: Vec<serde_json::Value>) {
+    emit_editor_call_pane(app, None, method, args);
+}
+
+pub fn emit_editor_call_pane(
+    app: &AppHandle,
+    pane: Option<String>,
+    method: &str,
+    args: Vec<serde_json::Value>,
+) {
     let _ = app.emit(
         CH_EDITOR_CALL,
         EditorCall {
             method: method.to_string(),
             args,
-            pane: None,
+            pane,
         },
     );
 }
@@ -693,11 +809,16 @@ fn start_watcher(app: &AppHandle, shared: &SharedApp, root: PathBuf) {
             if !relevant {
                 return;
             }
-            let with_times = {
+            let (with_times, auto_merge, keep_history) = {
                 let rt = shared_w.lock();
-                matches!(rt.settings.file_sort.as_str(), "modified" | "created")
+                (
+                    matches!(rt.settings.file_sort.as_str(), "modified" | "created"),
+                    rt.settings.auto_merge_external_changes,
+                    rt.settings.keep_history,
+                )
             };
             let scan = scan_vault(&root_w, with_times);
+            let mut external_edits: Vec<(String, String, String)> = Vec::new();
             {
                 let mut rt = shared_w.lock();
                 if let Some(vault) = rt.vault.as_mut() {
@@ -712,6 +833,69 @@ fn start_watcher(app: &AppHandle, shared: &SharedApp, root: PathBuf) {
                     vault.tree_revision += 1;
                     vault.canvas_revision += 1;
                     vault.base_revision += 1;
+
+                    // Detect external changes on open documents and auto-reload / 3-way merge / conflict.
+                    let open_paths: Vec<String> = vault.documents.keys().cloned().collect();
+                    let all_paths = vault.all_notes.clone();
+                    for rel in open_paths {
+                        let abs = vault.abs(&rel);
+                        let Ok(disk_text) = fs::read_to_string(&abs) else { continue };
+                        let mut index_update: Option<String> = None;
+                        if let Some(doc) = vault.documents.get_mut(&rel) {
+                            if disk_text == doc.disk_base || disk_text == doc.text {
+                                continue;
+                            }
+                            if !doc.is_dirty {
+                                let old = doc.text.clone();
+                                doc.text = disk_text.clone();
+                                doc.disk_base = disk_text.clone();
+                                doc.conflict = None;
+                                external_edits.push((rel.clone(), old, disk_text.clone()));
+                                index_update = Some(disk_text);
+                            } else {
+                                let merged = merge::three_way_merge(&doc.disk_base, &doc.text, &disk_text);
+                                if auto_merge {
+                                    if let Some(merged_text) = merged {
+                                        let old = doc.text.clone();
+                                        let _ = write_atomic(&abs, &merged_text);
+                                        if keep_history {
+                                            vault.history.record(&rel, &merged_text);
+                                        }
+                                        doc.text = merged_text.clone();
+                                        doc.disk_base = merged_text.clone();
+                                        doc.is_dirty = false;
+                                        doc.conflict = None;
+                                        external_edits.push((rel.clone(), old, merged_text.clone()));
+                                        index_update = Some(merged_text);
+                                    } else {
+                                        doc.conflict = Some(DocConflict {
+                                            disk_text,
+                                            merged_text: None,
+                                        });
+                                    }
+                                } else {
+                                    doc.conflict = Some(DocConflict {
+                                        disk_text,
+                                        merged_text: merged,
+                                    });
+                                }
+                            }
+                        }
+                        if let Some(updated) = index_update {
+                            vault.index.update_note(&rel, updated, &all_paths);
+                            vault.index_revision += 1;
+                        }
+                    }
+                }
+            }
+            for (path, old_text, new_text) in external_edits {
+                let is_active = shared_w
+                    .lock()
+                    .vault
+                    .as_ref()
+                    .is_some_and(|v| v.active_path() == Some(path.as_str()));
+                if is_active {
+                    emit_editor_call(&app_w, "applyExternalEdits", vec![json!(old_text), json!(new_text)]);
                 }
             }
             push_tree(&app_w, &shared_w);
@@ -742,8 +926,10 @@ pub fn open_note(app: &AppHandle, shared: &SharedApp, rel_path: &str, new_tab: b
                     OpenDoc {
                         path: rel_path.to_string(),
                         text: disk.clone(),
+                        disk_base: disk.clone(),
                         is_dirty: false,
                         last_saved: file_stat_ms(&abs).1,
+                        conflict: None,
                     },
                 );
                 Some(disk)

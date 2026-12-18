@@ -2,7 +2,9 @@
 
 use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
+use holocron_core::layout::Layout;
 use holocron_core::note_parser::{Heading, Property};
+use holocron_core::sync_conflicts::SyncConflict;
 use holocron_core::vault_index::{Backlink, OutgoingLink};
 
 pub const CH_STATE: &str = "holocron:state";
@@ -88,30 +90,33 @@ pub struct ToastView {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct LayoutLeaf {
-    pub kind: String,
-    pub id: String,
+pub struct PaneInfo {
     pub path: Option<String>,
+    pub title: String,
+    pub is_dirty: bool,
+    pub has_warning: bool,
+    pub kind: String,
+    pub revision: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Layout {
-    pub root: LayoutLeaf,
-    pub focused: String,
+pub struct ConflictView {
+    pub path: String,
+    pub file_name: String,
+    pub mine: String,
+    pub theirs: String,
+    pub can_merge: bool,
 }
 
-impl Layout {
-    pub fn single_pane() -> Self {
-        Self {
-            root: LayoutLeaf {
-                kind: "leaf".into(),
-                id: "main".into(),
-                path: None,
-            },
-            focused: "main".into(),
-        }
-    }
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Workspace {
+    pub layout: Layout,
+    pub tabs: Vec<String>,
+    pub pinned: usize,
+    pub active: usize,
+    pub ui: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -147,16 +152,16 @@ pub struct VaultView {
     pub recent_notes: Vec<String>,
     pub bookmarks: Vec<String>,
     pub layout: Layout,
-    pub panes: HashMap<String, serde_json::Value>,
+    pub panes: HashMap<String, PaneInfo>,
     pub stack_tabs: bool,
     pub workspaces: Vec<String>,
     pub last_workspace: Option<String>,
-    pub sync_conflicts: Vec<serde_json::Value>,
+    pub sync_conflicts: Vec<SyncConflict>,
     pub toast: Option<ToastView>,
     pub doc: Option<DocView>,
     pub canvas: Option<serde_json::Value>,
     pub base: Option<serde_json::Value>,
-    pub conflict: Option<serde_json::Value>,
+    pub conflict: Option<ConflictView>,
     pub templates: Vec<String>,
     pub is_indexing: bool,
     pub properties: Vec<PropertySummary>,
