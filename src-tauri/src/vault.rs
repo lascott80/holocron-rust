@@ -14,6 +14,9 @@ use serde_json::json;
 use tauri::{AppHandle, Emitter};
 use uuid::Uuid;
 
+use holocron_core::attachment_usage::{
+    AttachmentCleanupItem, AttachmentConfirmView, AttachmentOrganiseView,
+};
 use holocron_core::layout::{Layout, MAIN_PANE};
 use holocron_core::link_rewriter;
 use holocron_core::merge;
@@ -26,12 +29,14 @@ use crate::history::NoteHistory;
 use crate::index_cache::BinaryIndexCache;
 use crate::ipc::{
     AppState, ConflictView, DocView, EditorCall, NoteDetails, PaneInfo, PropertySummary,
-    QuickCaptureView, RecentVault, SnippetView, SpellingView, TabView, ToastView, UpdateView,
-    VaultView, Workspace, CH_EDITOR_CALL, CH_STATE, CH_TREE,
+    QuickCaptureView, RecentVault, SnippetView, SpellingView, TabView, ToastView, VaultView,
+    Workspace, CH_EDITOR_CALL, CH_STATE, CH_TREE,
 };
+use crate::log;
 use crate::settings::Settings;
 use crate::snippets;
 use crate::store::FileStore;
+use crate::updater::UpdaterState;
 
 const MAX_RECENT_VAULTS: usize = 8;
 
@@ -42,6 +47,17 @@ pub struct Tab {
     pub pinned: bool,
     pub back: Vec<String>,
     pub forward: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum ToastAction {
+    RevealFile(PathBuf),
+}
+
+#[derive(Debug, Clone)]
+pub enum PendingAttachmentOp {
+    EmptyUnused,
+    UndoLast,
 }
 
 #[derive(Debug, Clone)]
@@ -83,7 +99,12 @@ pub struct Vault {
     pub selection: Option<String>,
     pub renaming: Option<String>,
     pub pending_deletion: Option<Vec<String>>,
+    pub attachment_cleanup: Option<Vec<AttachmentCleanupItem>>,
+    pub attachment_organise: Option<AttachmentOrganiseView>,
+    pub attachment_confirm: Option<AttachmentConfirmView>,
+    pub pending_attachment_op: Option<PendingAttachmentOp>,
     pub toast: Option<ToastView>,
+    pub toast_action: Option<ToastAction>,
     pub next_toast_id: u64,
     pub tree_revision: u64,
     pub index_revision: u64,
@@ -150,7 +171,12 @@ impl Vault {
             selection: None,
             renaming: None,
             pending_deletion: None,
+            attachment_cleanup: None,
+            attachment_organise: None,
+            attachment_confirm: None,
+            pending_attachment_op: None,
             toast: None,
+            toast_action: None,
             next_toast_id: 1,
             tree_revision: 0,
             index_revision: 0,
@@ -202,6 +228,25 @@ impl Vault {
             action_title: None,
             is_warning,
         });
+        self.toast_action = None;
+    }
+
+    pub fn show_toast_with_action(
+        &mut self,
+        message: impl Into<String>,
+        action_title: impl Into<String>,
+        action: ToastAction,
+        is_warning: bool,
+    ) {
+        let id = self.next_toast_id;
+        self.next_toast_id += 1;
+        self.toast = Some(ToastView {
+            id,
+            message: message.into(),
+            action_title: Some(action_title.into()),
+            is_warning,
+        });
+        self.toast_action = Some(action);
     }
 
     pub fn view(&self, settings: &Settings) -> VaultView {
@@ -360,9 +405,9 @@ impl Vault {
             renaming: self.renaming.clone(),
             pending_deletion: self.pending_deletion.clone(),
             pending_deletion_attachments: Vec::new(),
-            attachment_cleanup: None,
-            attachment_organise: None,
-            attachment_confirm: None,
+            attachment_cleanup: self.attachment_cleanup.clone(),
+            attachment_organise: self.attachment_organise.clone(),
+            attachment_confirm: self.attachment_confirm.clone(),
             recent_notes: self.recent_notes.clone(),
             bookmarks: self.bookmarks.clone(),
             layout: self.layout.clone(),
@@ -507,6 +552,8 @@ pub struct AppRuntime {
     pub watcher: Option<Debouncer<RecommendedWatcher>>,
     pub quick_capture_status: QuickCaptureView,
     pub spelling: SpellingView,
+    pub updater: UpdaterState,
+    pub os_is_dark: bool,
     pub launched_at: Instant,
 }
 
@@ -542,6 +589,8 @@ impl AppRuntime {
                 available: Vec::new(),
                 active: Vec::new(),
             },
+            updater: UpdaterState::new(),
+            os_is_dark: true,
             launched_at,
         }
     }
@@ -553,7 +602,8 @@ impl AppRuntime {
     pub fn is_dark(&self) -> bool {
         match self.settings.appearance.as_str() {
             "light" => false,
-            _ => true,
+            "dark" => true,
+            _ => self.os_is_dark,
         }
     }
 
@@ -586,12 +636,7 @@ impl AppRuntime {
             error_message: self.error_message.clone(),
             version: env!("CARGO_PKG_VERSION").to_string(),
             is_dark: self.is_dark(),
-            update: UpdateView {
-                status: "idle".into(),
-                current_version: env!("CARGO_PKG_VERSION").to_string(),
-                show_prompt: false,
-                message: None,
-            },
+            update: self.updater.view.clone(),
             quick_capture: self.quick_capture_status.clone(),
             spelling: self.spelling.clone(),
             snippets,
@@ -767,11 +812,11 @@ pub fn open_vault_async(app: AppHandle, shared: SharedApp, root_str: String) {
                 vault.index_revision += 1;
                 vault.is_indexing = false;
                 let total_ms = launched_at.elapsed().as_millis();
-                eprintln!(
-                    "[holocron-rust] vault scanned in {scan_ms}ms, indexed {} notes ({hit_count} cached, {miss_count} parsed) in {}ms (total since launch: {total_ms}ms)",
+                log::info(&format!(
+                    "vault scanned in {scan_ms}ms, indexed {} notes ({hit_count} cached, {miss_count} parsed) in {}ms (total since launch: {total_ms}ms)",
                     vault.all_notes.len(),
                     t1.elapsed().as_millis()
-                );
+                ));
                 let data = vault.completion_data();
                 let save_cache = miss_count > 0;
                 let t_snap = if save_cache { Some(vault.index.texts.clone()) } else { None };

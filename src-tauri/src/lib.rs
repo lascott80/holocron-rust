@@ -10,26 +10,76 @@ mod index_cache;
 mod ipc;
 mod jump_list;
 mod launch_args;
+mod log;
 mod page_title;
 mod settings;
 mod snippets;
 mod spellcheck;
 mod store;
+mod updater;
 mod vault;
 
 use std::sync::Arc;
 use std::time::Instant;
 
 use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
 use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    Manager, WindowEvent,
+    LogicalPosition, LogicalSize, Manager, Position, Size, Theme, WindowEvent,
 };
 use tauri_plugin_autostart::MacosLauncher;
 
 use crate::launch_args::parse_launch_args;
 use crate::vault::{open_vault_async, push_state, AppRuntime, SharedApp};
+
+const WINDOW_BOUNDS_KEY: &str = "windowBounds";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SavedWindowBounds {
+    x: Option<i32>,
+    y: Option<i32>,
+    width: u32,
+    height: u32,
+    maximized: Option<bool>,
+}
+
+pub fn apply_window_theme(window: &tauri::WebviewWindow, is_dark: bool) {
+    #[cfg(windows)]
+    {
+        let _ = window_vibrancy::apply_tabbed(window, Some(is_dark));
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (window, is_dark);
+    }
+}
+
+fn save_window_bounds(window: &tauri::Window, shared: &SharedApp) {
+    let Ok(maximized) = window.is_maximized() else { return };
+    if window.is_minimized().unwrap_or(false) {
+        return;
+    }
+    if let (Ok(size), Ok(pos), Ok(scale)) = (
+        window.inner_size(),
+        window.outer_position(),
+        window.scale_factor(),
+    ) {
+        let w = ((size.width as f64) / scale).round().max(720.0) as u32;
+        let h = ((size.height as f64) / scale).round().max(480.0) as u32;
+        let x = ((pos.x as f64) / scale).round() as i32;
+        let y = ((pos.y as f64) / scale).round() as i32;
+        let bounds = SavedWindowBounds {
+            x: Some(x),
+            y: Some(y),
+            width: w,
+            height: h,
+            maximized: Some(maximized),
+        };
+        shared.lock().store.set(WINDOW_BOUNDS_KEY, &bounds);
+    }
+}
 
 pub fn run() {
     let launched_at = Instant::now();
@@ -38,7 +88,7 @@ pub fn run() {
     let shared_for_single = shared.clone();
     let shared_for_protocol = shared.clone();
     let shared_for_setup = shared.clone();
-    let shared_for_close = shared.clone();
+    let shared_for_events = shared.clone();
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -66,10 +116,11 @@ pub fn run() {
             commands::holocron_editor_message,
         ])
         .setup(move |app| {
-            eprintln!(
-                "[holocron-rust] tauri setup reached in {}ms",
+            log::info(&format!(
+                "Holocron {} started (tauri setup in {}ms)",
+                env!("CARGO_PKG_VERSION"),
                 launched_at.elapsed().as_millis()
-            );
+            ));
 
             let start_hidden = {
                 let rt = shared_for_setup.lock();
@@ -82,16 +133,32 @@ pub fn run() {
             };
 
             if let Some(window) = app.get_webview_window("main") {
-                #[cfg(windows)]
-                {
-                    let is_dark = shared_for_setup.lock().is_dark();
-                    let _ = window_vibrancy::apply_tabbed(&window, Some(is_dark));
+                // Detect initial OS light/dark theme.
+                if let Ok(theme) = window.theme() {
+                    shared_for_setup.lock().os_is_dark = matches!(theme, Theme::Dark);
+                }
+                let is_dark = shared_for_setup.lock().is_dark();
+                apply_window_theme(&window, is_dark);
+
+                // Restore saved window bounds & maximized state.
+                if let Some(saved) = shared_for_setup.lock().store.get::<SavedWindowBounds>(WINDOW_BOUNDS_KEY) {
+                    let w = saved.width.max(720);
+                    let h = saved.height.max(480);
+                    let _ = window.set_size(Size::Logical(LogicalSize::new(w as f64, h as f64)));
+                    if let (Some(x), Some(y)) = (saved.x, saved.y) {
+                        if x > -4000 && x < 8000 && y > -2000 && y < 4000 {
+                            let _ = window.set_position(Position::Logical(LogicalPosition::new(x as f64, y as f64)));
+                        }
+                    }
+                    if saved.maximized == Some(true) {
+                        let _ = window.maximize();
+                    }
                 }
 
                 if !start_hidden {
                     let win_show = window.clone();
                     std::thread::spawn(move || {
-                        std::thread::sleep(std::time::Duration::from_millis(100));
+                        std::thread::sleep(std::time::Duration::from_millis(90));
                         let _ = win_show.show();
                     });
                 }
@@ -157,8 +224,9 @@ pub fn run() {
                 }
             }
 
-            // Register global Quick Capture shortcut.
+            // Register global Quick Capture shortcut and start background update checks.
             capture::register_capture_shortcut(app.handle(), &shared_for_setup, false);
+            updater::start_background_checks(app.handle().clone(), shared_for_setup.clone());
 
             // Load Windows native spellcheck languages & Jump List off the critical path.
             let app_bg = app.handle().clone();
@@ -191,10 +259,31 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(move |window, event| {
-            if window.label() == "main" {
-                if let WindowEvent::CloseRequested { api, .. } = event {
+            if window.label() != "main" {
+                return;
+            }
+            match event {
+                WindowEvent::ThemeChanged(theme) => {
+                    let is_dark = {
+                        let mut rt = shared_for_events.lock();
+                        rt.os_is_dark = matches!(theme, Theme::Dark);
+                        rt.is_dark()
+                    };
+                    if let Some(wv) = window.app_handle().get_webview_window("main") {
+                        apply_window_theme(&wv, is_dark);
+                    }
+                    push_state(window.app_handle(), &shared_for_events);
+                }
+                WindowEvent::Resized(_) | WindowEvent::Moved(_) => {
+                    save_window_bounds(window, &shared_for_events);
+                }
+                WindowEvent::Focused(false) => {
+                    shared_for_events.lock().save_all();
+                }
+                WindowEvent::CloseRequested { api, .. } => {
+                    save_window_bounds(window, &shared_for_events);
                     let run_in_bg = {
-                        let mut rt = shared_for_close.lock();
+                        let mut rt = shared_for_events.lock();
                         rt.save_all();
                         rt.settings.run_in_background
                     };
@@ -203,6 +292,7 @@ pub fn run() {
                         let _ = window.hide();
                     }
                 }
+                _ => {}
             }
         })
         .run(tauri::generate_context!())

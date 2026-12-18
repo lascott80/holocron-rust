@@ -2,6 +2,9 @@
 
 use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
+use holocron_core::attachment_usage::{
+    AttachmentCleanupItem, AttachmentConfirmView, AttachmentOrganiseView,
+};
 use holocron_core::layout::Layout;
 use holocron_core::note_parser::{Heading, Property};
 use holocron_core::sync_conflicts::SyncConflict;
@@ -25,6 +28,16 @@ pub struct RecentVault {
 #[serde(rename_all = "camelCase")]
 pub struct UpdateView {
     pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub release_notes: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub percent: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_checked: Option<u64>,
     pub current_version: String,
     pub show_prompt: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -146,9 +159,9 @@ pub struct VaultView {
     pub renaming: Option<String>,
     pub pending_deletion: Option<Vec<String>>,
     pub pending_deletion_attachments: Vec<String>,
-    pub attachment_cleanup: Option<serde_json::Value>,
-    pub attachment_organise: Option<serde_json::Value>,
-    pub attachment_confirm: Option<serde_json::Value>,
+    pub attachment_cleanup: Option<Vec<AttachmentCleanupItem>>,
+    pub attachment_organise: Option<AttachmentOrganiseView>,
+    pub attachment_confirm: Option<AttachmentConfirmView>,
     pub recent_notes: Vec<String>,
     pub bookmarks: Vec<String>,
     pub layout: Layout,

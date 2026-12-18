@@ -81,6 +81,58 @@ pub fn spelling_view(settings: &Settings) -> SpellingView {
     SpellingView { available, active }
 }
 
+pub fn suggestions_for_word(word: &str, languages: &[String]) -> Vec<String> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Globalization::{ISpellCheckerFactory, SpellCheckerFactory};
+        use windows::Win32::System::Com::{
+            CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_INPROC_SERVER,
+            COINIT_APARTMENTTHREADED,
+        };
+        use windows_core::{HSTRING, PWSTR};
+
+        let trimmed = word.trim();
+        if trimmed.is_empty() || trimmed.len() > 200 {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let Ok(factory): Result<ISpellCheckerFactory, _> =
+                CoCreateInstance(&SpellCheckerFactory, None, CLSCTX_INPROC_SERVER)
+            else {
+                return out;
+            };
+            let target_lang = languages.first().map(|s| s.as_str()).unwrap_or("en-US");
+            let Ok(checker) = factory.CreateSpellChecker(&HSTRING::from(target_lang)) else {
+                return out;
+            };
+            let Ok(enum_sugg) = checker.Suggest(&HSTRING::from(trimmed)) else {
+                return out;
+            };
+            let mut ptrs = [PWSTR::null(); 8];
+            let mut fetched = 0u32;
+            if enum_sugg.Next(&mut ptrs, Some(&mut fetched)).is_ok() {
+                for p in ptrs.iter().take(fetched as usize) {
+                    if let Ok(s) = p.to_string() {
+                        if !s.is_empty() {
+                            out.push(s);
+                        }
+                    }
+                    CoTaskMemFree(Some(p.0 as *const _));
+                }
+            }
+        }
+        out
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = (word, languages);
+        Vec::new()
+    }
+}
+
 pub fn add_word_to_dictionary(word: &str, languages: &[String]) -> bool {
     #[cfg(windows)]
     {

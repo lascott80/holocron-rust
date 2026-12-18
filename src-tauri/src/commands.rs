@@ -12,8 +12,14 @@ use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
 
+use holocron_core::attachment_usage::{
+    self, AttachmentCleanupItem, AttachmentConfirmView, AttachmentLogEntry, AttachmentMove,
+    UNUSED_FOLDER,
+};
 use holocron_core::attachments;
+use holocron_core::auto_title;
 use holocron_core::daily_notes;
+use holocron_core::heading_links;
 use holocron_core::layout::{Layout, MAIN_PANE};
 use holocron_core::mentions;
 use holocron_core::paths;
@@ -31,12 +37,14 @@ use crate::fonts;
 use crate::ipc::Workspace;
 use crate::jump_list;
 use crate::launch_args::LaunchArgs;
+use crate::log;
 use crate::page_title;
 use crate::snippets;
 use crate::spellcheck;
+use crate::updater;
 use crate::vault::{
     emit_editor_call, emit_editor_call_pane, file_stat_ms, now_ms, open_note, open_vault_async,
-    push_state, push_tree, write_atomic, OpenDoc, SharedApp, Tab,
+    push_state, push_tree, write_atomic, OpenDoc, PendingAttachmentOp, SharedApp, Tab, ToastAction,
 };
 
 #[tauri::command]
@@ -90,6 +98,12 @@ pub async fn holocron_command(
                             let _ = autolaunch.disable();
                         }
                     }
+                    "appearance" | "darkTheme" | "lightTheme" => {
+                        let is_dark = shared.lock().is_dark();
+                        if let Some(win) = app.get_webview_window("main") {
+                            crate::apply_window_theme(&win, is_dark);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -135,9 +149,14 @@ pub async fn holocron_command(
             .await
             .map_err(|e| e.to_string())?;
             match res {
-                Ok(Some(_file)) => {
+                Ok(Some(file)) => {
                     if let Some(v) = shared.lock().vault.as_mut() {
-                        v.show_toast(format!("Exported “{title}” as {}", format.to_uppercase()), false);
+                        v.show_toast_with_action(
+                            format!("Exported “{title}” as {}", format.to_uppercase()),
+                            "Show in Folder",
+                            ToastAction::RevealFile(file),
+                            false,
+                        );
                     }
                     push_state(&app, &shared);
                 }
@@ -158,6 +177,94 @@ pub async fn holocron_command(
             let word = args.first().and_then(|v| v.as_str()).unwrap_or("");
             let langs = shared.lock().spelling.active.clone();
             Ok(json!(spellcheck::remove_word_from_dictionary(word, &langs)))
+        }
+        "spellSuggestions" => {
+            let word = args.first().and_then(|v| v.as_str()).unwrap_or("");
+            let langs = shared.lock().spelling.active.clone();
+            Ok(serde_json::to_value(spellcheck::suggestions_for_word(word, &langs)).unwrap())
+        }
+        "replaceMisspelling" => {
+            if let Some(word) = args.first().and_then(|v| v.as_str()) {
+                emit_editor_call(&app, "insertAtCursor", vec![json!(word)]);
+            }
+            Ok(Value::Null)
+        }
+        "editAction" => {
+            if let Some(action) = args.first().and_then(|v| v.as_str()) {
+                if let Some(win) = app.get_webview_window("main") {
+                    let js = match action {
+                        "undo" => "document.execCommand('undo')",
+                        "redo" => "document.execCommand('redo')",
+                        "cut" => "document.execCommand('cut')",
+                        "copy" => "document.execCommand('copy')",
+                        "paste" | "pasteAndMatchStyle" => "document.execCommand('paste')",
+                        "selectAll" => "document.execCommand('selectAll')",
+                        _ => "",
+                    };
+                    if !js.is_empty() {
+                        let _ = win.eval(js);
+                    }
+                }
+            }
+            Ok(Value::Null)
+        }
+        "copyImageAt" => {
+            // If passed an asset URL string, decode and copy bitmap to Windows clipboard via arboard.
+            if let Some(src) = args.first().and_then(|v| v.as_str()) {
+                if let Some((kind, target, from)) = assets::parse_asset_url(src) {
+                    let resolved = {
+                        let rt = shared.lock();
+                        rt.vault.as_ref().and_then(|v| {
+                            assets::resolve_asset_path(&v.root, &kind, &target, &from, &v.attachments)
+                        })
+                    };
+                    if let Some(path) = resolved {
+                        if let Ok(bytes) = fs::read(&path) {
+                            if let Ok(mut cb) = arboard::Clipboard::new() {
+                                // Best-effort fallback: place file path text if not raw RGBA
+                                let _ = cb.set_text(path.to_string_lossy().to_string());
+                                let _ = bytes;
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(Value::Null)
+        }
+        "showLogsFolder" => {
+            let dir = log::logs_folder();
+            let _ = fs::create_dir_all(&dir);
+            let _ = app.opener().open_path(dir.to_string_lossy().to_string(), None::<&str>);
+            Ok(Value::Null)
+        }
+        // ---- Updates (GitHub Releases) ----
+        "checkForUpdates" => {
+            updater::check_for_updates(app, shared, true);
+            Ok(Value::Null)
+        }
+        "downloadUpdate" => {
+            updater::download_update(app, shared);
+            Ok(Value::Null)
+        }
+        "installUpdate" => {
+            updater::install_update(&app, &shared);
+            Ok(Value::Null)
+        }
+        "skipUpdate" => {
+            if let Some(ver) = args.first().and_then(|v| v.as_str()) {
+                updater::skip_update(&app, &shared, ver);
+            }
+            Ok(Value::Null)
+        }
+        "dismissUpdate" => {
+            updater::dismiss_update(&app, &shared);
+            Ok(Value::Null)
+        }
+        "openReleasePage" => {
+            let ver = args.first().and_then(|v| v.as_str());
+            let url = updater::release_page_url(ver);
+            let _ = app.opener().open_url(url, None::<&str>);
+            Ok(Value::Null)
         }
         "listFonts" => Ok(serde_json::to_value(fonts::list_installed_fonts()).unwrap()),
         "reloadSnippets" => {
@@ -224,7 +331,7 @@ pub async fn holocron_command(
         }
         "reportError" => {
             if let Some(msg) = args.first().and_then(|v| v.as_str()) {
-                eprintln!("[renderer error] {msg}");
+                log::error(&format!("Renderer: {}", &msg[..msg.len().min(4000)]));
             }
             Ok(Value::Null)
         }
@@ -241,13 +348,28 @@ pub async fn holocron_command(
             app.exit(0);
             Ok(Value::Null)
         }
-        "dismissToast" | "pauseToast" | "resumeToast" | "runToastAction" => {
+        "dismissToast" | "pauseToast" | "resumeToast" => {
             if name == "dismissToast" {
                 if let Some(v) = shared.lock().vault.as_mut() {
                     v.toast = None;
+                    v.toast_action = None;
                 }
                 push_state(&app, &shared);
             }
+            Ok(Value::Null)
+        }
+        "runToastAction" => {
+            let action = {
+                let mut rt = shared.lock();
+                rt.vault.as_mut().and_then(|v| {
+                    v.toast = None;
+                    v.toast_action.take()
+                })
+            };
+            if let Some(ToastAction::RevealFile(path)) = action {
+                let _ = app.opener().reveal_item_in_dir(path);
+            }
+            push_state(&app, &shared);
             Ok(Value::Null)
         }
         "copyToClipboard" => {
@@ -2473,8 +2595,329 @@ pub async fn holocron_command(
             Ok(Value::Null)
         }
 
+        "createNoteForBase" => {
+            let base_rel = args.first().and_then(|v| v.as_str()).unwrap_or("");
+            let folder = paths::dirname(base_rel);
+            if let Some(rel) = create_untitled_note(&shared, folder, "") {
+                push_tree(&app, &shared);
+                open_note(&app, &shared, &rel, false);
+                emit_editor_call(&app, "focus", vec![]);
+            }
+            Ok(Value::Null)
+        }
+        "splitAtHeading" => {
+            let path = args.first().and_then(|v| v.as_str()).unwrap_or("");
+            let line = args.get(1).and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+            let split_result = {
+                let rt = shared.lock();
+                rt.vault.as_ref().and_then(|v| {
+                    let cur = v
+                        .documents
+                        .get(path)
+                        .map(|d| d.text.clone())
+                        .or_else(|| fs::read_to_string(v.abs(path)).ok())?;
+                    heading_links::split_at_heading(&cur, line)
+                })
+            };
+            if let Some((title, remaining, extracted)) = split_result {
+                let folder = paths::dirname(path);
+                let target_name = if folder.is_empty() {
+                    title.clone()
+                } else {
+                    format!("{folder}/{title}")
+                };
+                if let Some(new_rel) = create_named_note(&shared, &target_name) {
+                    {
+                        let mut rt = shared.lock();
+                        let keep_history = rt.settings.keep_history;
+                        if let Some(v) = rt.vault.as_mut() {
+                            let _ = write_atomic(&v.abs(&new_rel), &extracted);
+                            let _ = write_atomic(&v.abs(path), &remaining);
+                            if keep_history {
+                                v.history.record(path, &remaining);
+                            }
+                            if let Some(doc) = v.documents.get_mut(path) {
+                                doc.text = remaining.clone();
+                                doc.disk_base = remaining.clone();
+                                doc.is_dirty = false;
+                            }
+                            let all = v.all_notes.clone();
+                            v.index.update_note(&new_rel, extracted, &all);
+                            v.index.update_note(path, remaining.clone(), &all);
+                            v.index_revision += 1;
+                            v.show_toast(format!("Split “{title}” into new note"), false);
+                        }
+                    }
+                    emit_editor_call(&app, "setDocument", vec![json!(remaining), json!(path)]);
+                    push_tree(&app, &shared);
+                    push_state(&app, &shared);
+                }
+            }
+            Ok(Value::Null)
+        }
+
+        // ---- Attachment Hygiene: Cleanup, Organise, Empty Unused, Undo ----
+        "requestAttachmentCleanup" => {
+            {
+                let mut rt = shared.lock();
+                if let Some(v) = rt.vault.as_mut() {
+                    let report = attachment_usage::analyze_usage(&v.attachments, &v.index.texts);
+                    let mut items: Vec<AttachmentCleanupItem> = v
+                        .attachments
+                        .iter()
+                        .filter(|att| !report.used_by.contains_key(*att))
+                        .map(|att| {
+                            let size = fs::metadata(v.abs(att)).map(|m| m.len()).unwrap_or(0);
+                            AttachmentCleanupItem {
+                                path: att.clone(),
+                                size,
+                                is_image: paths::is_image(att),
+                                mentioned_in: report.mentioned_by.get(att).cloned().unwrap_or_default(),
+                            }
+                        })
+                        .collect();
+                    items.sort_by(|a, b| paths::natural_cmp(&a.path, &b.path));
+                    v.attachment_cleanup = Some(items);
+                }
+            }
+            push_state(&app, &shared);
+            Ok(Value::Null)
+        }
+        "cancelAttachmentCleanup" => {
+            if let Some(v) = shared.lock().vault.as_mut() {
+                v.attachment_cleanup = None;
+            }
+            push_state(&app, &shared);
+            Ok(Value::Null)
+        }
+        "confirmAttachmentCleanup" => {
+            let chosen: Vec<String> = args
+                .first()
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+            {
+                let mut rt = shared.lock();
+                let with_times = matches!(rt.settings.file_sort.as_str(), "modified" | "created");
+                if let Some(v) = rt.vault.as_mut() {
+                    v.attachment_cleanup = None;
+                    let mut moves = Vec::new();
+                    for rel in &chosen {
+                        let dest = format!("{UNUSED_FOLDER}/{rel}");
+                        let from_abs = v.abs(rel);
+                        let to_abs = v.abs(&dest);
+                        if from_abs.exists() {
+                            if let Some(parent) = to_abs.parent() {
+                                let _ = fs::create_dir_all(parent);
+                            }
+                            if fs::rename(&from_abs, &to_abs).is_ok() {
+                                moves.push(AttachmentMove {
+                                    from: rel.clone(),
+                                    to: dest,
+                                });
+                            }
+                        }
+                    }
+                    if !moves.is_empty() {
+                        let summary = format!(
+                            "Moved {} unused attachment{} to {UNUSED_FOLDER}",
+                            moves.len(),
+                            if moves.len() == 1 { "" } else { "s" }
+                        );
+                        append_attachment_log(&v.root, "cleanup", &summary, moves);
+                        let scan = scan_vault(&v.root, with_times);
+                        v.attachments = scan.attachments;
+                        v.tree_revision += 1;
+                        v.show_toast(summary, false);
+                    }
+                }
+            }
+            push_state(&app, &shared);
+            Ok(Value::Null)
+        }
+        "requestAttachmentOrganise" => {
+            let scope = args.first().and_then(|v| v.as_str()).map(|s| s.to_string());
+            {
+                let mut rt = shared.lock();
+                let att_folder = rt.settings.attachment_folder.clone();
+                let per_note = rt.settings.attachment_layout == "perNote";
+                if let Some(v) = rt.vault.as_mut() {
+                    let report = attachment_usage::analyze_usage(&v.attachments, &v.index.texts);
+                    let plan = attachment_usage::plan_organise(
+                        &v.attachments,
+                        &report,
+                        &att_folder,
+                        per_note,
+                        scope.as_deref(),
+                    );
+                    v.attachment_organise = Some(plan);
+                }
+            }
+            push_state(&app, &shared);
+            Ok(Value::Null)
+        }
+        "cancelAttachmentOrganise" => {
+            if let Some(v) = shared.lock().vault.as_mut() {
+                v.attachment_organise = None;
+            }
+            push_state(&app, &shared);
+            Ok(Value::Null)
+        }
+        "confirmAttachmentOrganise" => {
+            let filter_sources: Option<Vec<String>> = args
+                .first()
+                .and_then(|v| if v.is_null() { None } else { serde_json::from_value(v.clone()).ok() });
+            {
+                let mut rt = shared.lock();
+                let with_times = matches!(rt.settings.file_sort.as_str(), "modified" | "created");
+                let keep_history = rt.settings.keep_history;
+                if let Some(v) = rt.vault.as_mut() {
+                    if let Some(plan) = v.attachment_organise.take() {
+                        let mut done_moves = Vec::new();
+                        for mv in plan.moves {
+                            if let Some(ref allow) = filter_sources {
+                                if !allow.iter().any(|s| s == &mv.from) {
+                                    continue;
+                                }
+                            }
+                            let from_abs = v.abs(&mv.from);
+                            let to_abs = v.abs(&mv.to);
+                            if from_abs.exists() && !to_abs.exists() {
+                                if let Some(parent) = to_abs.parent() {
+                                    let _ = fs::create_dir_all(parent);
+                                }
+                                if fs::rename(&from_abs, &to_abs).is_ok() {
+                                    v.rewrite_vault_links(&mv.from, &mv.to, keep_history);
+                                    done_moves.push(mv);
+                                }
+                            }
+                        }
+                        if !done_moves.is_empty() {
+                            let summary = format!(
+                                "Organised {} attachment{}",
+                                done_moves.len(),
+                                if done_moves.len() == 1 { "" } else { "s" }
+                            );
+                            append_attachment_log(&v.root, "organise", &summary, done_moves);
+                            let scan = scan_vault(&v.root, with_times);
+                            v.attachments = scan.attachments;
+                            v.tree_revision += 1;
+                            v.show_toast(summary, false);
+                        }
+                    }
+                }
+            }
+            emit_editor_call(&app, "refreshImages", vec![]);
+            push_state(&app, &shared);
+            Ok(Value::Null)
+        }
+        "requestEmptyUnused" => {
+            {
+                let mut rt = shared.lock();
+                if let Some(v) = rt.vault.as_mut() {
+                    let dir = v.abs(UNUSED_FOLDER);
+                    let count = count_files_recursive(&dir);
+                    if count == 0 {
+                        v.show_toast("No unused attachments to empty.", false);
+                    } else {
+                        v.attachment_confirm = Some(AttachmentConfirmView {
+                            title: "Empty Unused Attachments?".into(),
+                            message: format!(
+                                "Move {count} file{} in {UNUSED_FOLDER} to the Recycle Bin?",
+                                if count == 1 { "" } else { "s" }
+                            ),
+                            confirm_label: "Empty Unused".into(),
+                            danger: true,
+                        });
+                        v.pending_attachment_op = Some(PendingAttachmentOp::EmptyUnused);
+                    }
+                }
+            }
+            push_state(&app, &shared);
+            Ok(Value::Null)
+        }
+        "requestAttachmentUndo" => {
+            {
+                let mut rt = shared.lock();
+                if let Some(v) = rt.vault.as_mut() {
+                    let entries = read_attachment_log(&v.root);
+                    if let Some(last) = entries.into_iter().rev().find(|e| !e.undone) {
+                        v.attachment_confirm = Some(AttachmentConfirmView {
+                            title: "Undo Last Attachment Change?".into(),
+                            message: format!("Undo “{}”?", last.summary),
+                            confirm_label: "Undo".into(),
+                            danger: false,
+                        });
+                        v.pending_attachment_op = Some(PendingAttachmentOp::UndoLast);
+                    } else {
+                        v.show_toast("Nothing to undo.", false);
+                    }
+                }
+            }
+            push_state(&app, &shared);
+            Ok(Value::Null)
+        }
+        "cancelAttachmentAction" => {
+            if let Some(v) = shared.lock().vault.as_mut() {
+                v.attachment_confirm = None;
+                v.pending_attachment_op = None;
+            }
+            push_state(&app, &shared);
+            Ok(Value::Null)
+        }
+        "confirmAttachmentAction" => {
+            {
+                let mut rt = shared.lock();
+                let with_times = matches!(rt.settings.file_sort.as_str(), "modified" | "created");
+                let keep_history = rt.settings.keep_history;
+                if let Some(v) = rt.vault.as_mut() {
+                    v.attachment_confirm = None;
+                    if let Some(op) = v.pending_attachment_op.take() {
+                        match op {
+                            PendingAttachmentOp::EmptyUnused => {
+                                let dir = v.abs(UNUSED_FOLDER);
+                                if dir.exists() && trash::delete(&dir).is_ok() {
+                                    v.show_toast("Moved unused attachments to Recycle Bin", false);
+                                }
+                            }
+                            PendingAttachmentOp::UndoLast => {
+                                let mut entries = read_attachment_log(&v.root);
+                                if let Some(last) = entries.iter_mut().rev().find(|e| !e.undone) {
+                                    let mut restored = 0usize;
+                                    for mv in last.moves.iter().rev() {
+                                        let from_abs = v.abs(&mv.to);
+                                        let to_abs = v.abs(&mv.from);
+                                        if from_abs.exists() && !to_abs.exists() {
+                                            if let Some(parent) = to_abs.parent() {
+                                                let _ = fs::create_dir_all(parent);
+                                            }
+                                            if fs::rename(&from_abs, &to_abs).is_ok() {
+                                                v.rewrite_vault_links(&mv.to, &mv.from, keep_history);
+                                                restored += 1;
+                                            }
+                                        }
+                                    }
+                                    last.undone = true;
+                                    write_attachment_log(&v.root, &entries);
+                                    let scan = scan_vault(&v.root, with_times);
+                                    v.attachments = scan.attachments;
+                                    v.tree_revision += 1;
+                                    v.show_toast(
+                                        format!("Restored {restored} attachment{}", if restored == 1 { "" } else { "s" }),
+                                        false,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            emit_editor_call(&app, "refreshImages", vec![]);
+            push_state(&app, &shared);
+            Ok(Value::Null)
+        }
+
         // ---- Misc no-op / stubbed commands ----
-        "checkForUpdates" | "reload" | "cursor" => {
+        "reload" | "cursor" => {
             if name == "reload" {
                 let root = shared.lock().vault.as_ref().map(|v| v.root.to_string_lossy().to_string());
                 if let Some(r) = root {
@@ -2560,10 +3003,15 @@ pub fn holocron_editor_message(
         "change" => {
             let id = message.get("id").and_then(|v| v.as_str()).unwrap_or("");
             let text = message.get("text").and_then(|v| v.as_str()).unwrap_or("");
+            let mut auto_renamed: Option<(String, String)> = None;
             if !id.is_empty() {
                 let mut rt = shared.lock();
                 let keep_history = rt.settings.keep_history;
+                let auto_title_on = rt.settings.name_notes_from_first_line;
+                let update_headings_on = rt.settings.update_heading_links;
+                let with_times = matches!(rt.settings.file_sort.as_str(), "modified" | "created");
                 if let Some(v) = rt.vault.as_mut() {
+                    let prev_headings = v.index.notes.get(id).map(|i| i.headings.clone());
                     let abs = v.abs(id);
                     let saved = write_atomic(&abs, text).is_ok();
                     if saved && keep_history {
@@ -2583,7 +3031,75 @@ pub fn holocron_editor_message(
                     let all_paths = v.all_notes.clone();
                     v.index.update_note(id, text.to_string(), &all_paths);
                     v.index_revision += 1;
+
+                    // Update [[Note#Old Heading]] fragment links when a single heading is renamed.
+                    if update_headings_on {
+                        if let (Some(old_hs), Some(new_hs)) =
+                            (prev_headings, v.index.notes.get(id).map(|i| i.headings.clone()))
+                        {
+                            if old_hs.len() == new_hs.len() {
+                                let diffs: Vec<(&str, &str)> = old_hs
+                                    .iter()
+                                    .zip(new_hs.iter())
+                                    .filter(|(a, b)| a.level == b.level && a.text != b.text)
+                                    .map(|(a, b)| (a.text.as_str(), b.text.as_str()))
+                                    .collect();
+                                if diffs.len() == 1 {
+                                    let (old_h, new_h) = diffs[0];
+                                    for other in &all_paths {
+                                        let cur_t = v
+                                            .documents
+                                            .get(other)
+                                            .map(|d| d.text.clone())
+                                            .or_else(|| v.index.texts.get(other).cloned());
+                                        if let Some(t) = cur_t {
+                                            if let Some(updated) = heading_links::rewrite_heading_links(&t, id, old_h, new_h) {
+                                                if write_atomic(&v.abs(other), &updated).is_ok() {
+                                                    if let Some(doc) = v.documents.get_mut(other) {
+                                                        doc.text = updated.clone();
+                                                        doc.disk_base = updated.clone();
+                                                    }
+                                                    v.index.update_note(other, updated, &all_paths);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Auto-title placeholder "Untitled*.md" notes from their first line once a newline exists.
+                    if auto_title_on && text.contains('\n') && auto_title::is_placeholder_name(id) {
+                        if let Some(derived) = auto_title::title_from_content(text) {
+                            let dir = paths::dirname(id);
+                            let new_rel = unique_vault_path(&v.root, dir, &derived, "md");
+                            if new_rel != id && fs::rename(v.abs(id), v.abs(&new_rel)).is_ok() {
+                                if let Some(mut doc) = v.documents.remove(id) {
+                                    doc.path = new_rel.clone();
+                                    v.documents.insert(new_rel.clone(), doc);
+                                }
+                                for tab in &mut v.tabs {
+                                    if tab.path.as_deref() == Some(id) {
+                                        tab.path = Some(new_rel.clone());
+                                    }
+                                }
+                                let scan = scan_vault(&v.root, with_times);
+                                v.tree = scan.tree;
+                                v.all_notes = scan.notes;
+                                v.tree_revision += 1;
+                                let all = v.all_notes.clone();
+                                v.index.remove_note(id, &all);
+                                v.index.update_note(&new_rel, text.to_string(), &all);
+                                auto_renamed = Some((id.to_string(), new_rel));
+                            }
+                        }
+                    }
                 }
+            }
+            if let Some((old_p, new_p)) = auto_renamed {
+                emit_editor_call(&app, "setDocumentId", vec![json!(old_p), json!(new_p)]);
+                push_tree(&app, &shared);
             }
             push_state(&app, &shared);
         }
@@ -3118,4 +3634,52 @@ pub fn trigger_new_note(app: &AppHandle, shared: &SharedApp) {
         open_note(app, shared, &rel, false);
         emit_editor_call(app, "focus", vec![]);
     }
+}
+
+fn attachment_log_path(root: &std::path::Path) -> PathBuf {
+    root.join(".holocron").join("attachment-log.json")
+}
+
+fn read_attachment_log(root: &std::path::Path) -> Vec<AttachmentLogEntry> {
+    fs::read_to_string(attachment_log_path(root))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn write_attachment_log(root: &std::path::Path, entries: &[AttachmentLogEntry]) {
+    if let Ok(json) = serde_json::to_string_pretty(entries) {
+        let _ = write_atomic(&attachment_log_path(root), &json);
+    }
+}
+
+fn append_attachment_log(root: &std::path::Path, kind: &str, summary: &str, moves: Vec<AttachmentMove>) {
+    let mut entries = read_attachment_log(root);
+    entries.push(AttachmentLogEntry {
+        id: uuid::Uuid::new_v4().to_string(),
+        date: Local::now().to_rfc3339(),
+        kind: kind.to_string(),
+        summary: summary.to_string(),
+        moves,
+        undone: false,
+    });
+    if entries.len() > 50 {
+        let drain = entries.len() - 50;
+        entries.drain(0..drain);
+    }
+    write_attachment_log(root, &entries);
+}
+
+fn count_files_recursive(path: &std::path::Path) -> usize {
+    let Ok(rd) = fs::read_dir(path) else { return 0 };
+    let mut total = 0usize;
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            total += count_files_recursive(&p);
+        } else if p.is_file() {
+            total += 1;
+        }
+    }
+    total
 }

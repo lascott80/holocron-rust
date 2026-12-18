@@ -1,7 +1,10 @@
 //! Pure Rust core engine for Holocron (no UI or Tauri dependencies).
 
+pub mod attachment_usage;
 pub mod attachments;
+pub mod auto_title;
 pub mod daily_notes;
+pub mod heading_links;
 pub mod layout;
 pub mod link_rewriter;
 pub mod mentions;
